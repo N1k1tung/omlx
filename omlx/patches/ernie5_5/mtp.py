@@ -15,7 +15,9 @@ from ..mlx_lm_mtp.deepseek_v4_dspark import (
 )
 from ..mlx_lm_mtp.prompt_priming import owned_capture
 
-_VERIFY_ROWS = 6
+# The fused decode kernels cover eight rows (``language._DECODE_ROWS``), so
+# two requests at depth three (four rows each) still share one verify forward.
+_VERIFY_ROWS = 8
 
 
 class DraftContext(list):
