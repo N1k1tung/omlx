@@ -28,7 +28,7 @@ from mlx_vlm.models.deepseek_v4.language import (
     _extend_mask,
 )
 from mlx_vlm.models.mla import MultiLinear
-from mlx_vlm.models.switch_layers import SwitchGLU
+from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 
 from ...custom_kernels.attention import fast as attention_fast
 from ...custom_kernels.nax import is_nax_available
@@ -43,6 +43,7 @@ from ..deepseek_v41.gemv import mxfp8_gemv_each
 from ..deepseek_v41.head import project_logits
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
+from ..m5_gather_qmm_nax import sorted_gather_qmm_situ
 from ..mimo_v2.decode_fast import combine_rms
 from ..mlx_lm_mtp.cache_rollback import stage_functional_rotating_update
 from ..moe_routes import sort_routes
@@ -281,6 +282,8 @@ class LatentMoE(nn.Module):
         self._situ = mx.array(
             [config.activation_situ_beta, config.activation_situ_linear_beta]
         )
+        self._situ_beta = config.activation_situ_beta
+        self._situ_linear_beta = config.activation_situ_linear_beta
 
     def __call__(self, x):
         routed = None
@@ -296,6 +299,33 @@ class LatentMoE(nn.Module):
     def _routed_sorted(self, latent, ids, weights):
         experts = self.switch_mlp
         x, row_map, idx, inv_order = sort_routes(mx.expand_dims(latent, (-2, -3)), ids)
+        # The oQe imatrix collector's wrapper delegates ``mode``; require the
+        # real class so calibration still observes every gate/up input.
+        if all(
+            type(p) is QuantizedSwitchLinear and p.mode == "mxfp4"
+            for p in (experts.gate_proj, experts.up_proj, experts.down_proj)
+        ):
+            act = sorted_gather_qmm_situ(
+                x,
+                (experts.gate_proj.weight, experts.gate_proj.scales),
+                (experts.up_proj.weight, experts.up_proj.scales),
+                idx.astype(mx.uint32),
+                group_size=experts.down_proj.group_size,
+                bits=experts.gate_proj.bits,
+                mode="mxfp4",
+                beta=self._situ_beta,
+                linear_beta=self._situ_linear_beta,
+                row_map=row_map.astype(mx.uint32),
+            )
+            if act is not None:
+                out = experts.down_proj(act, idx, sorted_indices=True)
+                if (
+                    out.dtype in (mx.bfloat16, mx.float16)
+                    and ids.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
+                ):
+                    return quant_fast.moe_weighted_sum(out, inv_order, weights)
+                out = out[inv_order].reshape(*ids.shape, -1).astype(mx.float32)
+                return (out * weights[..., None]).sum(axis=-2).astype(latent.dtype)
         x = x[row_map]
         act = experts.activation(
             experts.up_proj(x, idx, sorted_indices=True),

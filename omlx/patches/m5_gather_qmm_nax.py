@@ -1164,7 +1164,17 @@ namespace omlx_gqmm {
 // The result is gate * sigmoid(alpha * gate) * (up + beta).
 template <typename T, int EPI>
 METAL_FUNC T act(T g, T u, thread const ActArgs<T>& a) {
-  if constexpr (EPI == 3) {
+  if constexpr (EPI == 4) {
+    // ERNIE 5.5 SiTU, every intermediate in float like the unfused
+    // ``_situ``: beta * tanh(gate / beta) * sigmoid(gate), then
+    // linear_beta * tanh(up / linear_beta), rounded once.
+    const float fg = float(g);
+    const float fu = float(u);
+    const float gg = Multiply()(
+        Multiply()(a.alpha, Tanh()(Divide()(fg, a.alpha))), Sigmoid()(fg));
+    const float uu = Multiply()(a.beta, Tanh()(Divide()(fu, a.beta)));
+    return static_cast<T>(Multiply()(gg, uu));
+  } else if constexpr (EPI == 3) {
     const float fg = Minimum()(Multiply()(float(g), a.gate_scale), a.bound);
     const float fu = Minimum()(
         Maximum()(Multiply()(float(u), a.up_scale), -a.bound), a.bound);
@@ -1255,22 +1265,27 @@ _FP_SPLIT_INIT = """const bool up_row = omlx_gqmm::loads_up<G>(
     const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);"""
 
 
-def _act_source(q_type: str, q_init: str, mapped: bool, oai: bool = False) -> str:
+def _act_source(
+    q_type: str, q_init: str, mapped: bool, oai: bool = False, situ: bool = False
+) -> str:
     # Mapped kernels read the sorted rows through the ``rmap`` input; the
     # others pass ``tiles`` as the (unread) row map.
-    # ``oai`` selects the split gate/up and SwiGLU-OAI operands.
+    # ``oai``/``situ`` select the split gate/up operands.
+    split = oai or situ
+    if situ:
+        args = "T(0), situ[0], T(0), situ[1], T(0), T(0)"
+    elif oai:
+        args = "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
+    else:
+        args = "lim[0]"
     return _ACT_SOURCE_TMPL.format(
         q_type=q_type,
-        q_init=_FP_SPLIT_INIT if oai else q_init,
-        args=(
-            "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
-            if oai
-            else "lim[0]"
-        ),
+        q_init=_FP_SPLIT_INIT if split else q_init,
+        args=args,
         mapped="true" if mapped else "false",
-        split="true" if oai else "false",
+        split="true" if split else "false",
         rmap="rmap" if mapped else "tiles",
-        w="w_sel" if oai else "(const device uint8_t*)w",
+        w="w_sel" if split else "(const device uint8_t*)w",
     )
 
 
@@ -1285,6 +1300,8 @@ _AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True)
 _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
 _FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
 _FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
+_FP_SITU_SOURCE = _act_source(*_FP_Q, mapped=False, situ=True)
+_FP_SITU_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, situ=True)
 
 _AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
     q_type=_AFFINE_Q[0],
@@ -1304,6 +1321,7 @@ _AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
 _EPI_SWIGLU = 1
 _EPI_CLAMPED = 2
 _EPI_OAI = 3
+_EPI_SITU = 4
 
 _SCHED_SEG = 0
 _SCHED_DB = 1
@@ -1371,25 +1389,34 @@ def _get_act_kernel(kind: str):
             "affine_act": ["biases"],
             "affine_split_act": ["biases", "wu", "su", "bu"],
             "fp_oai": ["wu", "su"],
+            "fp_situ": ["wu", "su"],
         }.get(family, [])
         inputs += ["tiles", "tile_count", "params"]
-        inputs += ["oai", "gsc", "usc"] if family == "fp_oai" else ["lim"]
+        if family == "fp_oai":
+            inputs += ["oai", "gsc", "usc"]
+        elif family == "fp_situ":
+            inputs += ["situ"]
+        else:
+            inputs += ["lim"]
         if mapped:
             inputs.append("rmap")
         source = {
             "affine_act": _AFFINE_ACT_SOURCE,
             "fp_act": _FP_ACT_SOURCE,
             "fp_oai": _FP_OAI_SOURCE,
+            "fp_situ": _FP_SITU_SOURCE,
             "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
             "affine_split_act_map": _AFFINE_SPLIT_ACT,
             "fp_act_map": _FP_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
+            "fp_situ_map": _FP_SITU_MAP_SOURCE,
         }[kind]
         name = {
             "affine_act": "omlx_gqmm_affine_swiglu",
             "affine_split_act": "omlx_gqmm_affine_split_swiglu",
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
             "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
+            "fp_situ": "omlx_gqmm_mxfp4_situ",
         }[family]
         kernel = mx.fast.metal_kernel(
             name=name + ("_map" if mapped else ""),
@@ -1404,9 +1431,9 @@ def _get_act_kernel(kind: str):
 
 def _get_kernel(kind: str):
     """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object (and
-    the ``*_act`` / ``fp_oai`` epilogue variants)."""
+    the ``*_act`` / ``fp_oai`` / ``fp_situ`` epilogue variants)."""
     global _header_failed
-    if kind.endswith(("_act", "_oai", "_map")):
+    if kind.endswith(("_act", "_oai", "_map", "_situ")):
         return _get_act_kernel(kind)
     kernel = _kernels.get(kind)
     if kernel is not None or _header_failed:
@@ -1612,7 +1639,9 @@ def _launch(
     if row_map is not None and not epi:
         return None
     if epi:
-        if mode == "affine" and up is not None:
+        if epi == _EPI_SITU:
+            kind = "fp_situ"
+        elif mode == "affine" and up is not None:
             kind = "affine_split_act"
         else:
             kind += "_oai" if epi == _EPI_OAI else "_act"
@@ -1650,6 +1679,8 @@ def _launch(
     if epi == _EPI_OAI:
         inputs.append(mx.array(limit, dtype=mx.float32))
         inputs += [scale.astype(mx.float32) for scale in expert_scales]
+    elif epi == _EPI_SITU:
+        inputs.append(mx.array(limit, dtype=mx.float32))
     elif epi:
         # The clip bound converts like the unfused path's Python-float
         # operand of mx.clip (float, then the activation dtype).
@@ -1805,6 +1836,8 @@ def _describe(key: tuple) -> str:
         limit = key[8]
         if key[7] == _EPI_OAI:
             epi = " + scaled SwiGLU-OAI, split gate/up"
+        elif key[7] == _EPI_SITU:
+            epi = " + SiTU, split gate/up"
         elif limit is None:
             epi = " + silu(gate) * up"
         else:
@@ -1846,6 +1879,17 @@ def _ref_scaled_swiglu_oai(
     return (x_glu * mx.sigmoid(alpha * x_glu) * (x_linear + beta)).astype(dtype)
 
 
+@partial(mx.compile, shapeless=True)
+def _ref_situ(x_up: mx.array, x_gate: mx.array, beta: float, linear_beta: float):
+    # ERNIE 5.5's SiTU (ernie5_5 language _situ), f32 intermediates.
+    dtype = x_gate.dtype
+    gate = x_gate.astype(mx.float32)
+    up = x_up.astype(mx.float32)
+    gate = beta * mx.tanh(gate / beta) * mx.sigmoid(gate)
+    up = linear_beta * mx.tanh(up / linear_beta)
+    return (gate * up).astype(dtype)
+
+
 def reference_activation(
     x_up: mx.array, x_gate: mx.array, limit: Optional[float] = None
 ) -> mx.array:
@@ -1858,9 +1902,12 @@ def reference_activation(
 
 def _canary_epilogue(wq, scales, biases, epi, limit):
     """``_launch`` weight operands and keywords of an epilogue canary on the
-    fused ``[E, 2 * _BN, K]`` problem: as is, or split into gate and up with
-    per-expert scales for the scaled SwiGLU-OAI."""
+    fused ``[E, 2 * _BN, K]`` problem: as is, or split into gate and up for
+    the scaled SwiGLU-OAI (with per-expert scales) and SiTU."""
     kw = dict(epi=epi, limit=limit)
+    if epi == _EPI_SITU:
+        kw["up"] = (wq[:, _BN:], scales[:, _BN:])
+        return (wq[:, :_BN], scales[:, :_BN], None), kw
     if epi != _EPI_OAI:
         return (wq, scales, biases), kw
     kw["up"] = (wq[:, _BN:], scales[:, _BN:])
@@ -1902,6 +1949,8 @@ def _self_test_act(key: tuple) -> Optional[bool]:
         if epi == _EPI_OAI:
             gate_scale, up_scale = (s[idx][:, None, None] for s in kw["expert_scales"])
             ref = _ref_scaled_swiglu_oai(x_up, x_gate, up_scale, gate_scale, *limit)
+        elif epi == _EPI_SITU:
+            ref = _ref_situ(x_up, x_gate, *limit)
         else:
             ref = reference_activation(x_up, x_gate, limit)
         ok = _bits_equal(out, ref)
@@ -2159,6 +2208,67 @@ def sorted_gather_qmm_swiglu_oai(
         x, w, scales, None, indices, group_size, bits, mode, plan, stream,
         epi=_EPI_OAI, limit=consts, row_map=row_map, up=(wu, su),
         expert_scales=expert_scales,
+    )
+
+
+def sorted_gather_qmm_situ(
+    x: mx.array,
+    gate: tuple[mx.array, mx.array],
+    up: tuple[mx.array, mx.array],
+    indices: mx.array,
+    *,
+    group_size: int,
+    bits: int,
+    mode: str,
+    beta: float,
+    linear_beta: float,
+    stream=None,
+    plan: Optional[Plan] = None,
+    verify: bool = True,
+    row_map: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """ERNIE 5.5's SiTU of separate gate and up projections for sorted rows.
+
+    ``gate`` and ``up`` are the ``(w, scales)`` of two FP4 ``[E, n, K]``
+    operands. Returns ``[M, 1, n]``: with ``g`` and ``u`` the
+    ``sorted_gather_qmm`` of each, in float32
+    ``beta * tanh(g / beta) * sigmoid(g)`` times
+    ``linear_beta * tanh(u / linear_beta)``, rounded once. The tiles, the
+    epilogue and ``row_map`` are those of ``sorted_gather_qmm_swiglu``, and
+    each instantiation must match the unfused path bitwise on a canary
+    before it is used.
+
+    Returns None when unsupported or not verified.
+    """
+    (w, scales), (wu, su) = gate, up
+    if mode not in _FP4_GROUP or wu.shape != w.shape or wu.dtype != w.dtype:
+        return None
+    if su.shape != scales.shape or su.dtype != scales.dtype:
+        return None
+    if not supports(x, w, scales, None, indices, group_size, bits, mode, row_map):
+        return None
+    M, K = int(indices.shape[0]), int(x.shape[2])
+    E, n = int(w.shape[0]), int(w.shape[1])
+    consts = (float(beta), float(linear_beta))
+    if (2 * n) % _BN or not all(math.isfinite(c) for c in consts):
+        return None
+    if plan is None:
+        plan = _plan(M, E, K, 2 * n)
+    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
+        plan = plan._replace(sched=_SCHED_SEG)
+    if verify:
+        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
+        if not _checked(key, _self_test) or not _checked(
+            key + (_EPI_SITU, consts), _self_test_act
+        ):
+            return None
+        if row_map is not None and not _checked(
+            key + (_EPI_SITU, consts, "map"), _self_test_act_map
+        ):
+            return None
+    return _launch(
+        x, w, scales, None, indices, group_size, bits, mode, plan, stream,
+        epi=_EPI_SITU, limit=consts, row_map=row_map, up=(wu, su),
     )
 
 
