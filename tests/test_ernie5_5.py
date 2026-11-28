@@ -277,6 +277,38 @@ def test_hyper_connection_matches_reference_and_rows_are_independent():
         assert mx.array_equal(part_out, out[:, :rows]).item()
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs a Metal GPU")
+def test_hc_boundary_fuses_expand_and_collapse():
+    """The pipelined boundary must match the composed collapse and expand."""
+    mx.random.seed(6)
+    config = ModelConfig()
+    width = config.hidden_size
+    hc, norm = language.HyperConnection(config), nn.RMSNorm(width)
+    hc.fn = mx.random.normal(hc.fn.shape) * (4 * width) ** -0.5
+    hc.base = mx.random.normal(hc.base.shape) * 0.3
+    hc.scale = mx.array([0.7, 0.9, 1.3])
+    norm.weight = (1 + 0.1 * mx.random.normal((width,))).astype(mx.bfloat16)
+    x = mx.random.normal((1, 8, 4, width)).astype(mx.bfloat16)
+    y = mx.random.normal((1, 8, width)).astype(mx.bfloat16)
+    normed, mixes = hc.collapse(x, norm)
+    out = hc.expand(y, x, mixes)
+
+    stream, fused_normed, post, comb = language._hc_boundary(hc, norm, x, None)
+    assert mx.array_equal(stream, x).item()
+    assert _rel(fused_normed, normed) < 1e-3
+    assert _rel(_hc_expand_op(y, x, post, comb), out) < 1e-3
+
+    stream, next_mixes = kernels.hc_expand_project(
+        y, x, post, comb, hc.fn, config.rms_norm_eps
+    )
+    assert _rel(stream, out) < 1e-3
+    flat = out.astype(mx.float32).flatten(-2)
+    ref_mixes = (flat @ hc.fn.T) / (
+        mx.sqrt(mx.mean(flat * flat, -1, keepdims=True)) + config.rms_norm_eps
+    )
+    assert _rel(next_mixes, ref_mixes) < 1e-3
+
+
 def _latent_moe(mode):
     mx.random.seed(5)
     config = ModelConfig(

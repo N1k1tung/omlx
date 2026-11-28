@@ -14,7 +14,12 @@ from mlx_vlm.models.base import (
     scaled_dot_product_attention,
 )
 from mlx_vlm.models.cache import CacheList, KVCache, PoolingCache, RotatingKVCache
-from mlx_vlm.models.deepseek_v4.hyper_connection import HyperHead
+from mlx_vlm.models.deepseek_v4.hyper_connection import (
+    HyperHead,
+    _hc_kernel,
+    _hc_ops,
+    hc_expand,
+)
 from mlx_vlm.models.deepseek_v4.language import (
     Compressor,
     DeepseekV4RoPE,
@@ -361,6 +366,9 @@ class HyperConnection(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.iters = config.hc_sinkhorn_iters
+        self.mult = config.hc_mult
+        self.eps = config.hc_eps
+        self.norm_eps = config.rms_norm_eps
         count = (2 + config.hc_mult) * config.hc_mult
         self.fn = mx.zeros(
             (count, config.hc_mult * config.hidden_size), dtype=mx.float32
@@ -376,6 +384,73 @@ class HyperConnection(nn.Module):
         return kernels.hc_expand(
             mixes, y, x, self.scale, self.base, self._eps, self.iters
         )
+
+
+def _hc_mix(connection, x):
+    """Composed collapse when the boundary kernels decline the block."""
+    flat = x.astype(mx.float32).flatten(-2)
+    fn = connection.fn.astype(mx.float32)
+    projected = flat @ fn.T
+    mixes = projected / (
+        mx.sqrt(mx.mean(flat * flat, axis=-1, keepdims=True)) + connection.norm_eps
+    )
+    use_kernel = (
+        connection.mult == 4
+        and connection.eps == 1e-6
+        and mx.default_device() == mx.gpu
+    )
+    collapse = _hc_kernel if use_kernel else _hc_ops
+    return collapse(
+        x,
+        flat.reshape(x.shape),
+        mixes,
+        connection.scale,
+        connection.base,
+        connection.mult,
+        connection.iters,
+        connection.eps,
+    )
+
+
+def _hc_boundary(connection, norm, x, pending):
+    """Expand ``pending`` into ``x``, then collapse and normalize for a sublayer.
+
+    Returns ``(stream, normed, post, comb)``; two launches when the boundary
+    kernels cover the block, the composed operations otherwise.
+    """
+    weight = norm.weight if type(norm) is nn.RMSNorm else None
+    mixes = None
+    if pending is not None:
+        out = kernels.hc_expand_project(
+            pending[0], x, pending[1], pending[2], connection.fn, connection.norm_eps
+        )
+        if out is not None:
+            x, mixes = out
+            pending = None
+    if pending is not None:
+        stream = kernels.hc_expand_stream(pending[0], x, pending[1], pending[2])
+        x = (
+            stream
+            if stream is not None
+            else hc_expand(pending[0], x, pending[1], pending[2])
+        )
+    if mixes is None and weight is not None:
+        mixes = kernels.hc_project(x, connection.fn, connection.norm_eps)
+    if mixes is not None:
+        out = kernels.hc_collapse_norm(
+            x,
+            mixes,
+            connection.scale,
+            connection.base,
+            weight,
+            connection.iters,
+            connection.eps,
+            connection.norm_eps,
+        )
+        if out is not None:
+            return x, out[0], out[1], out[2]
+    h, post, comb = _hc_mix(connection, x)
+    return x, norm(h), post, comb
 
 
 class VirtualHeads(nn.Module):
@@ -917,6 +992,19 @@ class DecoderLayer(nn.Module):
         h, mixes = self.ffn_hc.collapse(x, self.ffn_norm)
         return self.ffn_hc.expand(self.ffn(h), x, mixes)
 
+    def short(self, x, cache=None, pending=None):
+        """A decode or verify block, with the last expand left to the caller.
+
+        ``pending`` is the ``(h, post, comb)`` of the sublayer before this
+        layer, not yet expanded into ``x``. Returns the stream this layer's
+        feed-forward read and its own pending expand, so that every expand
+        runs in the same launch as the projection that follows it.
+        """
+        x, h, post, comb = _hc_boundary(self.attn_hc, self.attn_norm, x, pending)
+        h = self.attn(h, cache)
+        x, h, post, comb = _hc_boundary(self.ffn_hc, self.ffn_norm, x, (h, post, comb))
+        return x, (self.ffn(h), post, comb)
+
 
 class ErnieModel(nn.Module):
     def __init__(self, config):
@@ -948,13 +1036,31 @@ class ErnieModel(nn.Module):
         if len(cache) != len(self.layers):
             raise ValueError("Expected one cache per decoder layer")
         submit = cache[0] is not None and h.shape[0] * h.shape[1] <= _DECODE_ROWS
+        # Decode and verify blocks carry each layer's last expand into the
+        # next layer's first projection.
+        short = submit
+        last = len(self.layers) - 1
+        pending = None
         captured = []
         for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            h = layer(h, layer_cache)
+            if short:
+                h, pending = layer.short(h, layer_cache, pending)
+                if i in taps or i == last:
+                    stream = kernels.hc_expand_stream(
+                        pending[0], h, pending[1], pending[2]
+                    )
+                    h = (
+                        stream
+                        if stream is not None
+                        else hc_expand(pending[0], h, pending[1], pending[2])
+                    )
+                    pending = None
+            else:
+                h = layer(h, layer_cache)
             if i in taps:
                 captured.append(h[:, -(tap_rows or h.shape[1]) :].mean(axis=2))
             if submit:
-                mx.async_eval(h, _states(layer_cache))
+                mx.async_eval(h, *(_states(layer_cache)), *(pending or ()))
         if isinstance(cache[0], list):
             # mlx: an fp32 matmul over B rows rounds differently from B one-row calls.
             h = mx.concatenate([self.hc_head(row[None]) for row in h])

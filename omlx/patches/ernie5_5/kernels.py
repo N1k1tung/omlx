@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import struct
 from functools import cache
 
 import mlx.core as mx
@@ -245,6 +246,410 @@ SITU = Activation(
                     act[out] = T(ga * ua);""",
     inputs=("situ",),
 )
+
+
+# A decode or verify block carries each sublayer's last expand into the next
+# sublayer's projection: one launch rebuilds the stream and projects the next
+# mixes, one launch runs the sinkhorn, collapse and layer norm. The composed
+# path needs three launches per boundary (parts, pre, expand).
+_HC_MAX_ROWS = 8
+_HALF = (mx.bfloat16, mx.float16)
+
+
+def _bits(value):
+    return struct.unpack("<i", struct.pack("<f", float(value)))[0]
+
+
+def _hc_available():
+    return mx.metal.is_available() and mx.default_device() == mx.gpu
+
+
+_HC_PROJECT_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint group = threadgroup_position_in_grid.x;
+    const uint row = group / MIX;
+    const uint m = group % MIX;
+    constexpr uint D4 = D / 4;
+    constexpr uint N4 = HC * D4;
+    using T4 = vec<T, 4>;
+    const device float4* f4 = (const device float4*)(fn + size_t(m) * HC * D);
+    const device T4* r4 = (const device T4*)(res + size_t(row) * HC * D);
+    EXPAND_SETUP
+    float acc = 0;
+    float sq = 0;
+    for (uint c = tid; c < N4; c += TG) {
+        EXPAND_VALUE
+        acc += dot(f4[c], v);
+        sq += dot(v, v);
+    }
+    acc = simd_sum(acc);
+    sq = simd_sum(sq);
+    threadgroup float part_acc[32];
+    threadgroup float part_sq[32];
+    if (lane == 0) {
+        part_acc[sg] = acc;
+        part_sq[sg] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float a = 0;
+        float q = 0;
+        for (uint i = 0; i < TG / 32; ++i) {
+            a += part_acc[i];
+            q += part_sq[i];
+        }
+        const float eps = as_type<float>(uint(EPS_BITS));
+        mixes[row * MIX + m] = a / (metal::precise::sqrt(q / float(HC * D)) + eps);
+    }
+"""
+
+_EXPAND_SETUP = r"""
+    const device T4* h4 = (const device T4*)(h + size_t(row) * D);
+    device T4* o4 = (device T4*)(stream + size_t(row) * HC * D);
+"""
+
+_EXPAND_VALUE = r"""
+        const uint s = c / D4;
+        const uint d = c % D4;
+        float4 e = float4(r4[d]) * comb[row * HC * HC + s];
+        for (uint t = 1; t < HC; ++t) {
+            e += float4(r4[t * D4 + d]) * comb[(row * HC + t) * HC + s];
+        }
+        e += float4(h4[d]) * post[row * HC + s];
+        const T4 stored = T4(e);
+        if (m == 0) {
+            o4[c] = stored;
+        }
+        const float4 v = float4(stored);
+"""
+
+# The same expand arithmetic without the projection, for a block whose next
+# mixes are not wanted (a tap capture or the last layer). Keeping the fma
+# order identical to ``hc_expand_project`` keeps decode and verify bit-equal.
+_HC_EXPAND_STREAM_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    constexpr uint D4 = D / 4;
+    constexpr uint N4 = HC * D4;
+    using T4 = vec<T, 4>;
+    const device T4* r4 = (const device T4*)(residual + size_t(row) * HC * D);
+    const device T4* h4 = (const device T4*)(h + size_t(row) * D);
+    device T4* o4 = (device T4*)(out + size_t(row) * HC * D);
+    for (uint c = tid; c < N4; c += TG) {
+        const uint s = c / D4;
+        const uint d = c % D4;
+        float4 e = float4(r4[d]) * comb[row * HC * HC + s];
+        for (uint t = 1; t < HC; ++t) {
+            e += float4(r4[t * D4 + d]) * comb[(row * HC + t) * HC + s];
+        }
+        e += float4(h4[d]) * post[row * HC + s];
+        o4[c] = T4(e);
+    }
+"""
+
+# One threadgroup per row. Simdgroup 0 runs the sinkhorn iterations, then
+# every thread collapses its share of the streams, rounds it to T, and the
+# row is RMS-normalized with the layer norm's weight.
+_HC_COLLAPSE_NORM_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.x;
+
+    constexpr int MIX = (2 + HC) * HC;
+    constexpr int BASE_OFF = 2 * HC;
+    constexpr float EPS = EPS_INT * 1e-9;
+
+    const device float* mix = mixes + row * MIX;
+    device float* post_out = post + row * HC;
+    device float* comb_out = comb + row * HC * HC;
+
+    threadgroup float pre_shared[HC];
+
+    if (sg == 0) {
+        const float pre_scale = scale[0];
+        const float post_scale = scale[1];
+        const float comb_scale = scale[2];
+
+        const float active = (lane < (uint)HC) ? 1.0f : 0.0f;
+        const uint llane = metal::min(lane, (uint)(HC - 1));
+
+        float pre_z = mix[llane] * pre_scale + base[llane];
+        float post_z = mix[HC + llane] * post_scale + base[HC + llane];
+        float pre_v = 1.0f / (1.0f + metal::fast::exp(-pre_z)) + EPS;
+        float post_v = 2.0f / (1.0f + metal::fast::exp(-post_z));
+
+        if (lane < (uint)HC) {
+            pre_shared[lane] = pre_v;
+            post_out[lane] = post_v;
+        }
+
+        float4 v = (*(const device float4*)(mix + BASE_OFF + llane * HC) * comb_scale
+                    + *(const device float4*)(base + BASE_OFF + llane * HC))
+                   * active;
+        float row_max = metal::max(metal::max(v.x, v.y), metal::max(v.z, v.w));
+        float4 e = metal::fast::exp(v - row_max) * active;
+        float4 r = e * (1.0f / (e.x + e.y + e.z + e.w + EPS)) + EPS * active;
+
+        float4 col_inv = 1.0f / (float4(simd_sum(r.x), simd_sum(r.y),
+                                        simd_sum(r.z), simd_sum(r.w)) + EPS);
+        r *= col_inv;
+        for (int iter = 1; iter < ITERS; ++iter) {
+            r *= (1.0f / (r.x + r.y + r.z + r.w + EPS)) * active;
+            col_inv = 1.0f / (float4(simd_sum(r.x), simd_sum(r.y),
+                                     simd_sum(r.z), simd_sum(r.w)) + EPS);
+            r *= col_inv;
+        }
+        if (lane < (uint)HC) {
+            *(device float4*)(comb_out + lane * HC) = r;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float p0 = pre_shared[0];
+    const float p1 = pre_shared[1];
+    const float p2 = pre_shared[2];
+    const float p3 = pre_shared[3];
+
+    using T4 = vec<T, 4>;
+    using W4 = vec<W, 4>;
+    constexpr uint D4 = D / 4;
+    const device T4* x0 = (const device T4*)(x + size_t(row) * HC * D);
+    const device T4* x1 = x0 + D4;
+    const device T4* x2 = x1 + D4;
+    const device T4* x3 = x2 + D4;
+    const device W4* w4 = (const device W4*)weight;
+    device T4* o4 = (device T4*)(out + size_t(row) * D);
+
+    float4 kept[CHUNKS];
+    float acc = 0;
+    uint n = 0;
+    for (uint d = tid; d < D4; d += TG, ++n) {
+        const float4 value = fma(float4(p0), float4(x0[d]),
+                             fma(float4(p1), float4(x1[d]),
+                             fma(float4(p2), float4(x2[d]), float4(p3) * float4(x3[d]))));
+        const float4 stored = float4(T4(value));
+        kept[n] = stored;
+        acc += dot(stored, stored);
+    }
+    acc = simd_sum(acc);
+    threadgroup float partial[32];
+    threadgroup float inv_rms[1];
+    if (lane == 0) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0;
+        for (uint i = 0; i < TG / 32; ++i) {
+            total += partial[i];
+        }
+        inv_rms[0] = metal::precise::rsqrt(
+            total / float(D) + as_type<float>(uint(NORM_EPS_BITS)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inv_rms[0];
+    n = 0;
+    for (uint d = tid; d < D4; d += TG, ++n) {
+        o4[d] = T4(float4(w4[d]) * float4(T4(kept[n] * inv)));
+    }
+"""
+
+
+def _hc_project_threads(values):
+    return 32 * max(1, min(8, (values // 4 + 31) // 32))
+
+
+def _hc_shapes_ok(x, fn):
+    if x.ndim != 4 or fn.ndim != 2:
+        return False
+    batch, length, hc, width = x.shape
+    return (
+        _hc_available()
+        and x.dtype in _HALF
+        and fn.dtype == mx.float32
+        and width % 4 == 0
+        and fn.shape[1] == hc * width
+        and 1 <= batch * length <= _HC_MAX_ROWS
+    )
+
+
+@cache
+def _hc_boundary_project_kernel(expand):
+    source = _HC_PROJECT_SOURCE.replace(
+        "EXPAND_SETUP", _EXPAND_SETUP if expand else ""
+    ).replace(
+        "EXPAND_VALUE",
+        _EXPAND_VALUE if expand else "const float4 v = float4(r4[c]);",
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            "ernie_hc_boundary_expand_project"
+            if expand
+            else "ernie_hc_boundary_project"
+        ),
+        input_names=["res", "fn", "h", "post", "comb"] if expand else ["res", "fn"],
+        output_names=["mixes", "stream"] if expand else ["mixes"],
+        source=source,
+    )
+
+
+@cache
+def _hc_collapse_norm_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_hc_boundary_collapse_norm",
+        input_names=["x", "mixes", "scale", "base", "weight"],
+        output_names=["out", "post", "comb"],
+        source=_HC_COLLAPSE_NORM_SOURCE,
+    )
+
+
+def hc_project(x, fn, norm_eps):
+    """Normalized hyper-connection mixes of ``x`` (B, L, HC, D)."""
+    if not _hc_shapes_ok(x, fn):
+        return None
+    batch, length, hc, width = x.shape
+    mix = fn.shape[0]
+    threads = _hc_project_threads(hc * width)
+    return _hc_boundary_project_kernel(False)(
+        inputs=[x, fn],
+        template=[
+            ("T", x.dtype),
+            ("HC", hc),
+            ("D", width),
+            ("MIX", mix),
+            ("TG", threads),
+            ("EPS_BITS", _bits(norm_eps)),
+        ],
+        grid=(batch * length * mix * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(batch, length, mix)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def hc_expand_project(h, residual, post, comb, fn, norm_eps):
+    """Expand a sublayer output into the stream and project the next mixes.
+
+    Returns ``(stream, mixes)``.
+    """
+    if not _hc_shapes_ok(residual, fn) or h.dtype != residual.dtype:
+        return None
+    batch, length, hc, width = residual.shape
+    if (
+        h.shape != (batch, length, width)
+        or post.shape != (batch, length, hc)
+        or comb.shape != (batch, length, hc, hc)
+        or post.dtype != mx.float32
+        or comb.dtype != mx.float32
+    ):
+        return None
+    mix = fn.shape[0]
+    threads = _hc_project_threads(hc * width)
+    mixes, stream = _hc_boundary_project_kernel(True)(
+        inputs=[residual, fn, h, post, comb],
+        template=[
+            ("T", residual.dtype),
+            ("HC", hc),
+            ("D", width),
+            ("MIX", mix),
+            ("TG", threads),
+            ("EPS_BITS", _bits(norm_eps)),
+        ],
+        grid=(batch * length * mix * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(batch, length, mix), (batch, length, hc, width)],
+        output_dtypes=[mx.float32, residual.dtype],
+    )
+    return stream, mixes
+
+
+@cache
+def _hc_expand_stream_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_hc_boundary_expand_stream",
+        input_names=["residual", "h", "post", "comb"],
+        output_names=["out"],
+        source=_HC_EXPAND_STREAM_SOURCE,
+    )
+
+
+def hc_expand_stream(h, residual, post, comb):
+    """Expand a sublayer output into the stream without projecting it."""
+    if residual.ndim != 4 or not _hc_available() or h.dtype != residual.dtype:
+        return None
+    batch, length, hc, width = residual.shape
+    if (
+        residual.dtype not in _HALF
+        or width % 4
+        or not 1 <= batch * length <= _HC_MAX_ROWS
+        or h.shape != (batch, length, width)
+        or post.shape != (batch, length, hc)
+        or comb.shape != (batch, length, hc, hc)
+        or post.dtype != mx.float32
+        or comb.dtype != mx.float32
+    ):
+        return None
+    threads = _hc_project_threads(hc * width)
+    return _hc_expand_stream_kernel()(
+        inputs=[residual, h, post, comb],
+        template=[
+            ("T", residual.dtype),
+            ("HC", hc),
+            ("D", width),
+            ("TG", threads),
+        ],
+        grid=(threads, batch * length, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[residual.shape],
+        output_dtypes=[residual.dtype],
+    )[0]
+
+
+def hc_collapse_norm(x, mixes, scale, base, weight, iters, eps, norm_eps):
+    """Sinkhorn, collapse and layer norm for ``x`` (B, L, 4, D)."""
+    if x.ndim != 4 or not _hc_available():
+        return None
+    batch, length, hc, width = x.shape
+    if (
+        hc != 4
+        or x.dtype not in _HALF
+        or width % 4
+        or not 1 <= batch * length <= _HC_MAX_ROWS
+        or mixes.shape != (batch, length, (2 + hc) * hc)
+        or mixes.dtype != mx.float32
+        or scale.dtype != mx.float32
+        or base.dtype != mx.float32
+        or weight.shape != (width,)
+        or weight.dtype not in (*_HALF, mx.float32)
+    ):
+        return None
+    threads = 32 * max(1, min(32, (width // 4 + 31) // 32))
+    chunks = (width // 4 + threads - 1) // threads
+    return _hc_collapse_norm_kernel()(
+        inputs=[x, mixes, scale, base, weight],
+        template=[
+            ("T", x.dtype),
+            ("W", weight.dtype),
+            ("HC", hc),
+            ("D", width),
+            ("ITERS", int(iters)),
+            ("EPS_INT", round(eps / 1e-9)),
+            ("NORM_EPS_BITS", _bits(norm_eps)),
+            ("TG", threads),
+            ("CHUNKS", chunks),
+        ],
+        grid=(batch * length * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[
+            (batch, length, width),
+            (batch, length, hc),
+            (batch, length, hc, hc),
+        ],
+        output_dtypes=[x.dtype, mx.float32, mx.float32],
+    )
 
 
 @cache
