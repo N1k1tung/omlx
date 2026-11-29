@@ -2,6 +2,7 @@
 
 import json
 import struct
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -10,6 +11,7 @@ from mlx.utils import tree_flatten
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.gguf import GgufError
+from omlx.patches.deepseek_v41 import decode_fused as df
 from omlx.patches.deepseek_v41.gguf import (
     _LAYER,
     _ROOT,
@@ -879,6 +881,42 @@ def test_gguf_q8_attention_pair_nax_precision_and_row_consistency(monkeypatch):
         reference = inputs @ weights.T
         tolerance = width * 2**-23 * (abs(inputs) @ abs(weights).T) + 2**-8 * abs(reference)
         assert np.all(abs(np.asarray(full.astype(mx.float32)) - reference) <= tolerance)
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+def test_gguf_q8_single_attention_nax_precision_and_row_consistency(monkeypatch):
+    width = 512
+    raw, rng = packed(8, (64, width), 117)
+    projection = GGUFProjection(mx.array(raw), qtype=8, input_dims=width)
+    att = SimpleNamespace(wq_b=projection)
+    c = SimpleNamespace(n_heads=2, head_dim=32, rope_head_dim=8, q_lora_rank=width)
+    x = mx.array(rng.normal(size=(16, width)), dtype=mx.bfloat16)
+    cos, sin = mx.zeros((16, 4)), mx.ones((16, 4))
+    monkeypatch.setattr(
+        df.DL, "kernel", lambda *args: pytest.fail("Expected the Q8_0 NAX kernel")
+    )
+
+    wide, unused = df.gemv_fp8_nb(x, projection, mma=True)
+    assert unused is None
+    inputs = np.asarray(x.astype(mx.float32), dtype=np.float64)
+    weights = np.asarray(
+        dequantize(projection.weight, 8, (64, width), mx.float32), dtype=np.float64
+    )
+    reference = inputs @ weights.T
+    tolerance = width * 2**-23 * (abs(inputs) @ abs(weights).T) + 2**-8 * abs(reference)
+    assert np.all(abs(np.asarray(wide.astype(mx.float32)) - reference) <= tolerance)
+
+    q = df.wqb_rope_nb(att, x, cos, sin, c, True)
+    heads = wide.reshape(16, 2, 32)
+    tail = heads[..., -8:].reshape(16, 2, 4, 2)
+    rotated = mx.stack((-tail[..., 1], tail[..., 0]), axis=-1).reshape(16, 2, 8)
+    expected = mx.concatenate((heads[..., :-8], rotated), axis=-1).reshape(16, 64)
+    assert mx.array_equal(q, expected).item()
+    for rows in (1, 6, 9):
+        out, _ = df.gemv_fp8_nb(x[-rows:], projection, mma=True)
+        query = df.wqb_rope_nb(att, x[-rows:], cos[-rows:], sin[-rows:], c, True)
+        assert mx.array_equal(out.view(mx.uint16), wide[-rows:].view(mx.uint16)).item()
+        assert mx.array_equal(query.view(mx.uint16), q[-rows:].view(mx.uint16)).item()
 
 
 def test_gguf_mtp_generation_matches_greedy(monkeypatch):

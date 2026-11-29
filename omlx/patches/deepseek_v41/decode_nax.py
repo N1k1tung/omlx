@@ -9,7 +9,7 @@ one weight pass per call.
 
 Numerics and batch invariance:
 - Inputs are act_quant FP8-in-bf16 activations or plain bf16, including GGUF
-  query/KV projections.
+  attention projections.
 - Affine codes (2..8 bits) are integers in 0..255, also exact in bfloat16_t;
   each quant group runs part = A @ Q^T in FP32 and folds scale * part + bias *
   sum(x) in FP32, matching aff8_rows / aff_mma8 without rounding dequantized
@@ -37,7 +37,8 @@ from .packed_attention import _READ
 MAX_ROWS = 16
 ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
-GGUF_Q8_PAIR = (("gguf", 8, 32),) * 2
+GGUF_Q8 = ("gguf", 8, 32)
+GGUF_Q8_PAIR = (GGUF_Q8, GGUF_Q8)
 
 ACT_QUANT_HEADER = r"""
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -516,7 +517,9 @@ __attribute__((always_inline)) inline void nax_reduce_tile(
 def _nax_role_macros(roles):
     lines = []
     for role, (mode, bits, gs) in roles:
-        if mode == "affine":
+        if mode == "gguf":
+            call = "q8_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
+        elif mode == "affine":
             call = f"aff_nax_accum<K_, {bits}, {gs}, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
         else:
             call = "mxfp8_nax_accum<K_, S_, NB_>(x_, w_, s_, n0_, sg_, fm_, fn_, q4_, ulong(K_), 0ul, acc_)"
@@ -614,9 +617,6 @@ inline void q8_nax_accum(
             }
     }
 }
-
-#define A_NAX(K, S, NB, x, w, sc, bi, n0, sg, fm, fn, q4, acc) q8_nax_accum<K, S, NB>(x, w, n0, sg, fm, fn, q4, acc)
-#define B_NAX A_NAX
 """
 
 _WQB_ROPE_SOURCE = r"""
@@ -803,11 +803,11 @@ _HEAD_BF16_SOURCE = r"""
 
 @cache
 def _pair_kernel(formats):
+    header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
     if formats == GGUF_Q8_PAIR:
-        header = _HEADER + gguf_header() + _GGUF_Q8_HEADER
+        header += gguf_header() + _GGUF_Q8_HEADER
         input_names = ["x", "wa", "wb"]
     else:
-        header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
         input_names = ["x", "wa", "sa", "ba", "wb", "sb", "bb"]
     tag = format_tag(formats)
     return mx.fast.metal_kernel(
@@ -822,10 +822,14 @@ def _pair_kernel(formats):
 @cache
 def _wqb_kernel(fmt):
     header = _HEADER + _nax_role_macros((("W", fmt),))
+    input_names = ["x", "w", "sc", "bi", "cosv", "sinv"]
+    if fmt == GGUF_Q8:
+        header += gguf_header() + _GGUF_Q8_HEADER
+        input_names = ["x", "w", "cosv", "sinv"]
     tag = format_tag((fmt,))
     return mx.fast.metal_kernel(
         name=f"v41_decode_wqb_rope_nax_{tag}",
-        input_names=["x", "w", "sc", "bi", "cosv", "sinv"],
+        input_names=input_names,
         output_names=["y"],
         source=_WQB_ROPE_SOURCE,
         header=header,
@@ -915,7 +919,7 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     if a.mode == "gguf":
         formats = GGUF_Q8_PAIR
         s = 8
-        inputs = [x, a.weight, b.weight]
+        inputs = [x, a.weight, a.weight if b is None else b.weight]
     else:
         fa = raw_weight_format(a)
         fb = fa if b is None else raw_weight_format(b)
@@ -943,10 +947,16 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     """wq_b + RoPE epilogue on NAX."""
     nb_vecs = int(qrq.shape[0])
     nq, k = c.n_heads * c.head_dim, c.q_lora_rank
-    fmt = raw_weight_format(att.wq_b)
+    wq_b = att.wq_b
+    if wq_b.mode == "gguf":
+        fmt = GGUF_Q8
+        inputs = [qrq, wq_b.weight, cos, sin]
+    else:
+        fmt = raw_weight_format(wq_b)
+        inputs = [qrq.astype(mx.bfloat16), wq_b.weight, wq_b.scales, _biases(wq_b), cos, sin]
     s = _k_split(nq, k // fmt[2])
     return _wqb_kernel(fmt)(
-        inputs=[qrq.astype(mx.bfloat16), att.wq_b.weight, att.wq_b.scales, _biases(att.wq_b), cos, sin],
+        inputs=inputs,
         template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),

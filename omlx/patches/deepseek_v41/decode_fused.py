@@ -726,7 +726,6 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     use_tile = affine or (mma and (gguf or formats == (DM.MXFP8, DM.MXFP8)))
     gguf_nax = (
         formats == DN.GGUF_Q8_PAIR
-        and b is not None
         and 1 <= b_n <= DN.MAX_ROWS
         and x.dtype == mx.bfloat16
         and na % 32 == nb % 32 == k % 256 == 0
@@ -799,7 +798,13 @@ def wqb_rope_nb(att, qrq, cos, sin, c, mma):
     fmt = DM.weight_format(att.wq_b)
     affine = _affine((fmt,))
     if affine or (mma and (fmt[0] == "gguf" or fmt == DM.MXFP8)):
-        if DN.format_supported(fmt, nq, c.q_lora_rank) and DN.nax_enabled():
+        gguf_nax = (
+            fmt == DN.GGUF_Q8
+            and 1 <= b_n <= DN.MAX_ROWS
+            and qrq.dtype == mx.bfloat16
+            and nq % 32 == c.q_lora_rank % 256 == 0
+        )
+        if (gguf_nax or DN.format_supported(fmt, nq, c.q_lora_rank)) and DN.nax_enabled():
             return DN.wqb_rope_nax(att, qrq, cos, sin, c)
         ks = (next(s for s in (2, 1) if c.q_lora_rank % (32 * s) == 0)
               if fmt[0] == "gguf"
@@ -1213,8 +1218,8 @@ def _gguf_block(blk, h, pre, caches, shareds, starts, c):
         ratio = c.compress_ratios[att._layer]
         positions = [start + j for start in starts for j in range(rn)]
         cos, sin = _cos_sin_nb(c, bool(ratio), positions)
-        qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c, quantize_query=False)
-        q = wqb_rope_nb(att, qrq, cos, sin, c, tiles)
+        qr, _, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c, quantize_query=False)
+        q = wqb_rope_nb(att, qr, cos, sin, c, tiles)
         if bn > 1 and rn == 1:
             # A decode batch whose windows are full shares one indexer pass and one
             # split attention over the request axis.
