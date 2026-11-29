@@ -711,7 +711,8 @@ def test_gguf_batched_decode_matches_single_requests(monkeypatch, ratio, exact):
 
 @pytest.mark.parametrize("ratio", [0, 2])
 @pytest.mark.parametrize("exact", [False, True])
-def test_gguf_batched_verify_matches_single_requests(monkeypatch, ratio, exact):
+@pytest.mark.parametrize(("rows", "n_heads"), [(3, 8), (6, 32)])
+def test_gguf_batched_verify_matches_single_requests(monkeypatch, ratio, exact, rows, n_heads):
     """Full-window GGUF verify blocks from several requests share one split attention
     and still match each request's own verify block."""
     from test_deepseek_v41_fused_decode import build
@@ -720,6 +721,7 @@ def test_gguf_batched_verify_matches_single_requests(monkeypatch, ratio, exact):
 
     model = build(
         n_layers=1,
+        n_heads=n_heads,
         compress_ratios=(ratio,),
         kv_source_layers=(0,) if ratio else (),
         index_source_layers=(0,) if ratio else (),
@@ -740,22 +742,21 @@ def test_gguf_batched_verify_matches_single_requests(monkeypatch, ratio, exact):
         )
     assert decode_fused.supported(blk, c)
 
-    batch, rows = 2, 3
-    prompt = [3, 4, 5, 6, 7, 8]
+    batch = 2
     singles, batched_caches = [], []
-    for _ in range(batch):
+    for prompt in ([3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15]):
         for target in (singles, batched_caches):
             cache = model.make_cache()
             mx.eval(model(mx.array([prompt]), cache=cache))
             target.append(cache[0])
-    start = singles[0].size()
-    assert start >= c.window_size
+    starts = [cache.size() for cache in singles]
+    assert min(starts) >= c.window_size
     mx.random.seed(91)
     h = mx.random.normal((batch, rows, c.hc_mult, c.dim)).astype(mx.bfloat16)
     pre = mx.ones((batch, rows, c.hc_mult), mx.float32)
     expected = [
         decode_fused.decode_block_verify(
-            blk, h[b : b + 1], pre[b : b + 1], singles[b], {}, start, c
+            blk, h[b : b + 1], pre[b : b + 1], singles[b], {}, starts[b], c
         )
         for b in range(batch)
     ]
@@ -772,7 +773,7 @@ def test_gguf_batched_verify_matches_single_requests(monkeypatch, ratio, exact):
 
     monkeypatch.setattr(decode_fused, "window_attention_bq", counted)
     actual_h, actual_pre = decode_fused.decode_block_verify_nb(
-        blk, h, pre, batched_caches, [{} for _ in range(batch)], [start] * batch, c
+        blk, h, pre, batched_caches, [{} for _ in range(batch)], starts, c
     )
     np.testing.assert_array_equal(actual_h.astype(mx.float32), expected_h.astype(mx.float32))
     np.testing.assert_array_equal(actual_pre, expected_pre)
