@@ -522,6 +522,31 @@ def test_gguf_fused_moe_keeps_unquantized_activations(formats, rows):
             )
 
 
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+def test_gguf_shared_nax_matches_across_verify_widths():
+    from test_deepseek_v41 import tiny
+
+    from omlx.patches.deepseek_v41 import decode_moe as dm
+    from omlx.patches.deepseek_v41.language import MoE
+
+    c = tiny(
+        dim=5120, moe_inter_dim=2304, n_routed_experts=8, n_activated_experts=6,
+        swiglu_limit=10,
+    )
+    mx.random.seed(86)
+    moe = MoE(c)
+    for name, qt in zip(("w1", "w3", "w2"), (16, 16, 22)):
+        setattr(moe.experts, name, gguf_module(getattr(moe.experts, name), qt, 92 + qt))
+        setattr(moe.shared_experts, name, gguf_module(getattr(moe.shared_experts, name), 8, 71 + qt))
+    x = mx.random.normal((6, c.dim)).astype(mx.bfloat16)
+    out, ids, weights = dm.fused_decode_moe_nb(moe, x, c, reuse_routes=True)
+    _, stock_ids, stock_weights = dm.fused_decode_moe_nb(moe, x, c, mma=False)
+    np.testing.assert_array_equal(ids, stock_ids)
+    np.testing.assert_array_equal(weights, stock_weights)
+    narrow = dm.fused_decode_moe_nb(moe, x[:3], c)[0]
+    np.testing.assert_array_equal(out[:3].view(mx.uint16), narrow.view(mx.uint16))
+
+
 @pytest.mark.parametrize("rows", [4, 6, 16])
 @pytest.mark.parametrize("pattern", ["distinct", "same", "mixed"])
 def test_gguf_route_pairs_preserve_every_original_slot(rows, pattern):

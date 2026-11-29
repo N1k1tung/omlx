@@ -819,6 +819,37 @@ _UP_NB_MMA_SHARED = r"""
     }
 """
 
+_UP_NB_NAX_SHARED = r"""
+        using Frag = omlx_nax::BaseNAXFrag;
+        const short2 coord = Frag::get_coord();
+        const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
+        const int n0 = int(rb) * 32;
+        const float lim = limit[0];
+        Frag::dtype_frag_t<float> g[2], u[2];
+        threadgroup float red[(S - 1) * 2 * 8 * 32];
+        q8_nax_accum<DIM, S, NB>(xq, sw1, n0, sg, fm, fn, q4, g);
+        nax_reduce_tile<S>(sg, lane, g, red);
+        q8_nax_accum<DIM, S, NB>(xq, sw3, n0, sg, fm, fn, q4, u);
+        nax_reduce_tile<S>(sg, lane, u, red);
+        if (sg == 0) {
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const int row = fm + 8 * i;
+                if (row >= NB) continue;
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int j = 0; j < 4; ++j) {
+                        float a = float(bfloat16_t(g[f][4 * i + j]));
+                        float b = float(bfloat16_t(u[f][4 * i + j]));
+                        if (lim > 0.0f) { a = min(a, lim); b = clamp(b, -lim, lim); }
+                        hqs[row * INTER + n0 + 16 * f + fn + j] =
+                            bfloat16_t(a / (1.0f + metal::precise::exp(-a)) * b);
+                    }
+            }
+        }
+    }
+"""
+
 # Pairing is bounded to 16 rows/top-8 (128 routes). The O(routes²) scan
 # avoids a host count read; compact/sort routes if larger batches need this path.
 _GGUF_ROUTE_PLAN = r"""
@@ -1137,7 +1168,7 @@ def _routed_up_kernel(formats):
 
 
 @cache
-def _kernels_nb(mma, formats):
+def _kernels_nb(mma, formats, gguf_nax=False):
     header = format_macros(zip(_ROLES, formats)) + _HEADER
     tag = format_tag(formats)
     rot_x, rot_h = _oqh_io(formats)
@@ -1145,9 +1176,10 @@ def _kernels_nb(mma, formats):
                  "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"] + ["xr"] * rot_x
     up_outputs = ["hq", "hqs", "out_idx", "out_w"] + ["hb"] * rot_h
     up = mx.fast.metal_kernel(
-        name=f"v41_decode_moe_up_nb_{'mma_' if mma else ''}{tag}", input_names=up_inputs,
+        name=f"v41_decode_moe_up_nb_{'nax_' if gguf_nax else 'mma_' if mma else ''}{tag}", input_names=up_inputs,
         output_names=up_outputs,
-        source=_UP_NB + (_UP_NB_MMA_SHARED if mma else _UP_NB_SHARED), header=header)
+        source=_UP_NB + (_UP_NB_NAX_SHARED if gguf_nax else _UP_NB_MMA_SHARED if mma else _UP_NB_SHARED),
+        header=header + DN.GGUF_Q8_TILE_HEADER if gguf_nax else header)
     down_r = mx.fast.metal_kernel(name=f"v41_decode_moe_down_routed_nb_{tag}",
                                   input_names=["hq", "idx", "w2", "s2p", "b2p"] + ["hr"] * rot_h,
                                   output_names=["partial"], source=_DOWN_R_NB, header=header)
@@ -1166,15 +1198,16 @@ def _gguf_route_plan_kernel():
 
 
 @cache
-def _gguf_reuse_kernels(mma, formats):
+def _gguf_reuse_kernels(mma, formats, gguf_nax=False):
     header = format_macros(zip(_ROLES, formats)) + _HEADER + "\n#define GGUF_REUSE_ROUTES\n"
     tag = format_tag(formats)
     up = mx.fast.metal_kernel(
-        name=f"v41_gguf_reuse_up_{int(mma)}_{tag}",
+        name=f"v41_gguf_reuse_up_{'nax' if gguf_nax else int(mma)}_{tag}",
         input_names=["groups", "idx", "weights", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p",
                      "sw1", "ss1", "sb1", "sw3", "ss3", "sb3"],
         output_names=["hq", "hqs", "out_idx", "out_w"],
-        source=_GGUF_REUSE_UP + (_UP_NB_MMA_SHARED if mma else _UP_NB_SHARED), header=header)
+        source=_GGUF_REUSE_UP + (_UP_NB_NAX_SHARED if gguf_nax else _UP_NB_MMA_SHARED if mma else _UP_NB_SHARED),
+        header=header + DN.GGUF_Q8_TILE_HEADER if gguf_nax else header)
     down = mx.fast.metal_kernel(
         name=f"v41_gguf_reuse_down_{tag}", input_names=["hq", "groups", "w2", "s2p", "b2p"],
         output_names=["partial"], source=_GGUF_REUSE_DOWN, header=header)
@@ -1186,20 +1219,24 @@ def _gguf_reuse_kernels(mma, formats):
 
 
 def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
-    """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
-    token's result equals fused_decode_moe on that token alone, bit for bit without matrix
-    tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
-    Matrix tiles preserve each token's activation policy; FP32 sum order may differ.
-    reuse_routes pairs repeated GGUF experts without changing per-token arithmetic."""
+    """Fused MoE on [NB, dim] BF16 FFN inputs, returning output, expert IDs and weights.
+
+    Explicit mma=False uses the single-row arithmetic. Default dispatch selects
+    suitable row or matrix kernels, which can differ in FP32 reduction order.
+    reuse_routes pairs repeated GGUF experts without changing per-token arithmetic.
+    """
     nb = x.shape[0]
     formats = _formats(moe)
-    # GGUF shared experts prefer row dots through five vectors on M5; from six
-    # the matrix tiles win. Other formats keep the M3-calibrated crossover.
     gguf = all(f[0] == "gguf" for f in formats)
+    dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
+    gguf_nax = (
+        gguf and mma is None and 3 <= nb <= 6 and x.dtype == mx.bfloat16
+        and (dim, inter, topk) == (5120, 2304, 6)
+        and formats[3:] == (DN.GGUF_Q8,) * 3 and DN.nax_enabled()
+    )
     if mma is None:
         mma = nb >= 6 if gguf else use_mma(nb)
     mma = mma and all(f[0] in ("mxfp8", "affine", "gguf") for f in formats[3:])
-    dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
     reuse_routes = reuse_routes and gguf and 4 <= nb <= 16 and topk <= 8
     use_nax = (
         mma
@@ -1211,7 +1248,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
     )
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
-    scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16 if use_nax else mx.float32)
+    scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16 if use_nax or gguf_nax else mx.float32)
     routing = [scores, moe.gate.bias, _const((config.route_scale,))]
     lim = _const((config.swiglu_limit,))
     if use_nax:
@@ -1233,7 +1270,8 @@ def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
             output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
         out = DN.shared_down_nax(hqs, partial, s, config)
         return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
-    up_k, down_r, down_s = (_gguf_reuse_kernels if reuse_routes else _kernels_nb)(mma, formats)
+    up_k, down_r, down_s = (_gguf_reuse_kernels if reuse_routes else _kernels_nb)(mma, formats, gguf_nax)
+    nax_split = [("S", DN.GGUF_SHARED_SPLIT)] if gguf_nax else []
     if reuse_routes:
         groups, idx, w = _gguf_route_plan_kernel()(
             inputs=routing, template=[("NB", nb), ("NE", ne), ("TOPK", topk)],
@@ -1245,11 +1283,12 @@ def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
         inputs=[*routing, lim, xq,
                 *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)]
         + ([e.w1.rotate(x)] if rot_x else []),
-        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+        template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)] + nax_split,
         grid=((nb * topk + 1) * 256, inter // 32, 1), threadgroup=(256, 1, 1),
         output_shapes=[(nb * topk * inter,), (nb * inter,), (nb * topk,), (nb * topk,)]
         + [(nb * topk * inter,)] * rot_h,
-        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        output_dtypes=[mx.float32, mx.bfloat16 if gguf_nax else mx.float32, mx.int32, mx.float32]
+        + [mx.bfloat16] * rot_h)
     partial = down_r(
         inputs=[hq, groups if reuse_routes else idx, *_parts(e.w2)]
         + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
@@ -1258,10 +1297,14 @@ def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
         threadgroup=(256, 1, 1) if reuse_routes else (topk * 32, 1, 1),
         output_shapes=[(nb * topk * dim if reuse_routes else nb * dim,)],
         output_dtypes=[mx.bfloat16 if reuse_routes else mx.float32])[0]
+    if gguf_nax:
+        down_s = DN._shared_down_kernel(DN.GGUF_Q8, reuse_routes)
+    tpg = 32 * DN.GGUF_SHARED_SPLIT if gguf_nax else 64
     out = down_s(
         inputs=[hqs, partial, *_parts(s.w2)],
-        template=[("DIM", dim), ("INTER", inter), ("NB", nb)] + ([("TOPK", topk)] if reuse_routes else []),
-        grid=(dim // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
+        template=[("DIM", dim), ("INTER", inter), ("NB", nb)]
+        + ([("TOPK", topk)] if reuse_routes else []) + nax_split,
+        grid=(dim // (32 if gguf_nax else 8) * tpg, 1, 1), threadgroup=(tpg, 1, 1),
         output_shapes=[(nb * dim,)], output_dtypes=[mx.bfloat16])[0]
     return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
 

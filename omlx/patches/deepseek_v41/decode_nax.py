@@ -39,6 +39,7 @@ ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
 GGUF_Q8 = ("gguf", 8, 32)
 GGUF_Q8_PAIR = (GGUF_Q8, GGUF_Q8)
+GGUF_SHARED_SPLIT = 8
 
 ACT_QUANT_HEADER = r"""
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -486,6 +487,9 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
     }
 }
 
+"""
+
+_REDUCE_HEADER = r"""
 // Reduce S K-split accumulators into simdgroup 0.
 template <int S>
 __attribute__((always_inline)) inline void nax_reduce_tile(
@@ -512,6 +516,8 @@ __attribute__((always_inline)) inline void nax_reduce_tile(
     }
 }
 """
+
+_HEADER += _REDUCE_HEADER
 
 
 def _nax_role_macros(roles):
@@ -619,6 +625,8 @@ inline void q8_nax_accum(
 }
 """
 
+GGUF_Q8_TILE_HEADER = NAX_TILE_HEADER + _REDUCE_HEADER + _GGUF_Q8_HEADER
+
 _WQB_ROPE_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
@@ -715,9 +723,17 @@ _SHARED_DOWN_SOURCE = r"""
                 const ulong base = ulong(r) * DIM + n0 + fn;
                 OMLX_NAX_UNROLL
                 for (int f = 0; f < 2; ++f)
-                    for (int c = 0; c < 4; ++c)
-                        out[base + 16 * f + c] = bfloat16_t(
-                            partial[base + 16 * f + c] + float(bfloat16_t(acc[f][4 * i + c])));
+                    for (int c = 0; c < 4; ++c) {
+#ifdef GGUF_REUSE_ROUTES
+                        const uint col = n0 + fn + 16 * f + c;
+                        float routed = 0.0f;
+                        for (int slot = 0; slot < TOPK; ++slot)
+                            routed += float(partial[(r * TOPK + slot) * DIM + col]);
+#else
+                        float routed = partial[base + 16 * f + c];
+#endif
+                        out[base + 16 * f + c] = bfloat16_t(routed + float(bfloat16_t(acc[f][4 * i + c])));
+                    }
             }
         }
     }
@@ -848,11 +864,15 @@ def _woa_kernel():
 
 
 @cache
-def _shared_down_kernel(fmt):
+def _shared_down_kernel(fmt, reuse_routes=False):
     header = _HEADER + _nax_role_macros((("S2", fmt),))
+    if fmt == GGUF_Q8:
+        header += gguf_header() + _GGUF_Q8_HEADER
+    if reuse_routes:
+        header += "\n#define GGUF_REUSE_ROUTES\n"
     tag = format_tag((fmt,))
     return mx.fast.metal_kernel(
-        name=f"v41_decode_moe_down_shared_nax_{tag}",
+        name=f"v41_decode_moe_down_shared_nax_{'reuse_' if reuse_routes else ''}{tag}",
         input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
         output_names=["out"],
         source=_SHARED_DOWN_SOURCE,
