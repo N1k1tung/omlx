@@ -724,10 +724,22 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     if mma is None:
         mma = b_n >= 6 if gguf else DM.use_mma(b_n)
     use_tile = affine or (mma and (gguf or formats == (DM.MXFP8, DM.MXFP8)))
+    gguf_nax = (
+        formats == DN.GGUF_Q8_PAIR
+        and b is not None
+        and 1 <= b_n <= DN.MAX_ROWS
+        and x.dtype == mx.bfloat16
+        and na % 32 == nb % 32 == k % 256 == 0
+    )
     if (
         use_tile
-        and DN.format_supported(formats[0], na, k)
-        and (b is None or DN.format_supported(formats[1], nb, k))
+        and (
+            gguf_nax
+            or (
+                DN.format_supported(formats[0], na, k)
+                and (b is None or DN.format_supported(formats[1], nb, k))
+            )
+        )
         and DN.nax_enabled()
     ):
         return DN.gemv_pair_nax(x, a, b)

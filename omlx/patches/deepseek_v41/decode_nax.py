@@ -8,8 +8,8 @@ matmul2d 16x32x16 kernels below process up to MAX_ROWS (16) rows per tile with
 one weight pass per call.
 
 Numerics and batch invariance:
-- Inputs are act_quant FP8-in-bf16 activations (or plain bf16 for the indexer
-  weight projection and LM head), exact in bfloat16_t.
+- Inputs are act_quant FP8-in-bf16 activations or plain bf16, including GGUF
+  query/KV projections.
 - Affine codes (2..8 bits) are integers in 0..255, also exact in bfloat16_t;
   each quant group runs part = A @ Q^T in FP32 and folds scale * part + bias *
   sum(x) in FP32, matching aff8_rows / aff_mma8 without rounding dequantized
@@ -17,6 +17,8 @@ Numerics and batch invariance:
 - MXFP8 codes (E4M3, 3 mantissa bits) are exact in bfloat16_t; each 32-element
   group runs part = A @ W^T in FP32 and multiplies by the power-of-two e8m0
   scale.
+- GGUF Q8_0 codes are signed integers, exact in bfloat16_t. FP32 accumulation
+  applies the original block scale after the dot product.
 - The K split S depends on the matrix shape and the GPU, never on NB, so every
   row gets identical bits at NB = 1 and inside any multi-row decode or verify batch.
 """
@@ -29,11 +31,13 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_skinny_qmm import split as _nax_split
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
 
+from .gguf_quant import header as gguf_header
 from .packed_attention import _READ
 
 MAX_ROWS = 16
 ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
+GGUF_Q8_PAIR = (("gguf", 8, 32),) * 2
 
 ACT_QUANT_HEADER = r"""
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -560,6 +564,61 @@ _GEMV_PAIR_SOURCE = r"""
     }
 """
 
+_GGUF_Q8_HEADER = r"""
+template <int K, int S, int NB>
+inline void q8_nax_accum(
+    const device bfloat16_t* x, const device uchar* w, int n0, int sg,
+    int fm, int fn, int q4,
+    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
+{
+    using Frag = omlx_nax::BaseNAXFrag;
+    constexpr int GROUPS = K / 32;
+    acc[0] = Frag::dtype_frag_t<float>(0);
+    acc[1] = Frag::dtype_frag_t<float>(0);
+    for (int g = sg; g < GROUPS; g += S) {
+        float codes[2][2][8];
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f)
+            for (int i = 0; i < 2; ++i) {
+                float factors[2];
+                const ulong row = n0 + 16 * f + fm + 8 * i;
+                gguf_decode8<8, true>(w + (row * GROUPS + g) * 34, 8 * q4, codes[f][i], factors);
+            }
+        Frag::dtype_frag_t<float> part[2];
+        part[0] = Frag::dtype_frag_t<float>(0);
+        part[1] = Frag::dtype_frag_t<float>(0);
+        OMLX_NAX_UNROLL
+        for (int j = 0; j < 2; ++j) {
+            Frag::dtype_frag_t<bfloat16_t> a, b[2];
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const ulong row = min(fm + 8 * i, NB - 1);
+                const auto xv = *(const device vec<bfloat16_t, 4>*)(x + row * K + 32 * g + 8 * q4 + 4 * j);
+                OMLX_NAX_UNROLL
+                for (int c = 0; c < 4; ++c) {
+                    a[4 * i + c] = xv[c];
+                    b[0][4 * i + c] = bfloat16_t(codes[0][i][4 * j + c]);
+                    b[1][4 * i + c] = bfloat16_t(codes[1][i][4 * j + c]);
+                }
+            }
+            Frag::mma(part[0], part[1], a, metal::false_type{}, b[0], b[1], metal::true_type{});
+        }
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f)
+            for (int c = 0; c < 4; ++c) {
+                const ulong row = n0 + 16 * f + fn + c;
+                const float scale = float(*(const device half*)(w + (row * GROUPS + g) * 34));
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i)
+                    acc[f][4 * i + c] = fma(part[f][4 * i + c], scale, acc[f][4 * i + c]);
+            }
+    }
+}
+
+#define A_NAX(K, S, NB, x, w, sc, bi, n0, sg, fm, fn, q4, acc) q8_nax_accum<K, S, NB>(x, w, n0, sg, fm, fn, q4, acc)
+#define B_NAX A_NAX
+"""
+
 _WQB_ROPE_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
@@ -744,11 +803,16 @@ _HEAD_BF16_SOURCE = r"""
 
 @cache
 def _pair_kernel(formats):
-    header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
+    if formats == GGUF_Q8_PAIR:
+        header = _HEADER + gguf_header() + _GGUF_Q8_HEADER
+        input_names = ["x", "wa", "wb"]
+    else:
+        header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
+        input_names = ["x", "wa", "sa", "ba", "wb", "sb", "bb"]
     tag = format_tag(formats)
     return mx.fast.metal_kernel(
         name=f"v41_decode_gemv_fp8_nax_{tag}",
-        input_names=["x", "wa", "sa", "ba", "wb", "sb", "bb"],
+        input_names=input_names,
         output_names=["ya", "yb"],
         source=_GEMV_PAIR_SOURCE,
         header=header,
@@ -848,17 +912,22 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     nb_vecs = int(x.shape[0])
     na, k = int(a.weight.shape[0]), int(a.input_dims)
     nb_rows = 0 if b is None else int(b.weight.shape[0])
-    fa = raw_weight_format(a)
-    fb = fa if b is None else raw_weight_format(b)
-    formats = (fa, fb)
-    groups = k // max(fa[2], fb[2])
-    s = _k_split(na + nb_rows, groups)
-    dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(_biases(a).dtype))
-    inputs = [
-        x.astype(mx.bfloat16),
-        a.weight, a.scales, _biases(a),
-        *((b.weight, b.scales, _biases(b)) if b is not None else dummy),
-    ]
+    if a.mode == "gguf":
+        formats = GGUF_Q8_PAIR
+        s = 8
+        inputs = [x, a.weight, b.weight]
+    else:
+        fa = raw_weight_format(a)
+        fb = fa if b is None else raw_weight_format(b)
+        formats = (fa, fb)
+        groups = k // max(fa[2], fb[2])
+        s = _k_split(na + nb_rows, groups)
+        dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(_biases(a).dtype))
+        inputs = [
+            x.astype(mx.bfloat16),
+            a.weight, a.scales, _biases(a),
+            *((b.weight, b.scales, _biases(b)) if b is not None else dummy),
+        ]
     ya, yb = _pair_kernel(formats)(
         inputs=inputs,
         template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s)],
