@@ -17,8 +17,8 @@ Numerics and batch invariance:
 - MXFP8 codes (E4M3, 3 mantissa bits) are exact in bfloat16_t; each 32-element
   group runs part = A @ W^T in FP32 and multiplies by the power-of-two e8m0
   scale.
-- GGUF Q8_0 codes are signed integers, exact in bfloat16_t. FP32 accumulation
-  applies the original block scale after the dot product.
+- GGUF Q8_0 and Q6_K codes are signed integers, exact in bfloat16_t. FP32
+  accumulation applies the original scale after each 32- or 16-element dot.
 - The K split S depends on the matrix shape and the GPU, never on NB, so every
   row gets identical bits at NB = 1 and inside any multi-row decode or verify batch.
 """
@@ -38,7 +38,9 @@ MAX_ROWS = 16
 ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
 GGUF_Q8 = ("gguf", 8, 32)
+GGUF_Q6 = ("gguf", 14, 256)
 GGUF_Q8_PAIR = (GGUF_Q8, GGUF_Q8)
+GGUF_Q6_PAIR = (GGUF_Q6, GGUF_Q6)
 GGUF_SHARED_SPLIT = 8
 
 ACT_QUANT_HEADER = r"""
@@ -524,7 +526,8 @@ def _nax_role_macros(roles):
     lines = []
     for role, (mode, bits, gs) in roles:
         if mode == "gguf":
-            call = "q8_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
+            quant = "q6" if bits == GGUF_Q6[1] else "q8"
+            call = f"{quant}_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
         elif mode == "affine":
             call = f"aff_nax_accum<K_, {bits}, {gs}, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
         else:
@@ -626,6 +629,71 @@ inline void q8_nax_accum(
 """
 
 GGUF_Q8_TILE_HEADER = NAX_TILE_HEADER + _REDUCE_HEADER + _GGUF_Q8_HEADER
+
+_GGUF_Q6_HEADER = r"""
+inline int4 q6_code4(const device uchar* b, uint k) {
+    const uint i = k % 128;
+    const uint lo = gguf_u32(b + 64 * (k / 128) + i % 64) >> (4 * (i / 64));
+    const uint hi = gguf_u32(b + 128 + 32 * (k / 128) + i % 32) >> (2 * (i / 32));
+    return int4(as_type<uchar4>((lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4))) - 32;
+}
+
+template <int K, int S, int NB>
+inline void q6_nax_accum(
+    const device bfloat16_t* x, const device uchar* w, int n0, int sg,
+    int fm, int fn, int q4,
+    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
+{
+    using Frag = omlx_nax::BaseNAXFrag;
+    constexpr int BLOCKS = K / 256;
+    const device uchar* input_rows[2][2];
+    const device uchar* output_rows[2][4];
+    const device bfloat16_t* xv[2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i)
+        xv[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 4 * q4;
+    OMLX_NAX_UNROLL
+    for (int f = 0; f < 2; ++f) {
+        acc[f] = Frag::dtype_frag_t<float>(0);
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i)
+            input_rows[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * BLOCKS * 210;
+        OMLX_NAX_UNROLL
+        for (int c = 0; c < 4; ++c)
+            output_rows[f][c] = w + ulong(n0 + 16 * f + fn + c) * BLOCKS * 210;
+    }
+    for (int g = sg; g < BLOCKS * 16; g += S) {
+        const uint block = g / 16, sub = g % 16, k = sub * 16 + 4 * q4;
+        const uint offset = block * 210;
+        Frag::dtype_frag_t<bfloat16_t> a, b[2];
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const auto values = *(const device vec<bfloat16_t, 4>*)(xv[i] + g * 16);
+            const int4 codes0 = q6_code4(input_rows[0][i] + offset, k);
+            const int4 codes1 = q6_code4(input_rows[1][i] + offset, k);
+            OMLX_NAX_UNROLL
+            for (int c = 0; c < 4; ++c) {
+                a[4 * i + c] = values[c];
+                b[0][4 * i + c] = bfloat16_t(codes0[c]);
+                b[1][4 * i + c] = bfloat16_t(codes1[c]);
+            }
+        }
+        Frag::dtype_frag_t<float> part[2] = {Frag::dtype_frag_t<float>(0), Frag::dtype_frag_t<float>(0)};
+        Frag::mma(part[0], part[1], a, metal::false_type{}, b[0], b[1], metal::true_type{});
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f)
+            for (int c = 0; c < 4; ++c) {
+                const device uchar* p = output_rows[f][c] + offset;
+                const float scale = float(*(const device half*)(p + 208)) * float(char(p[192 + sub]));
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i)
+                    acc[f][4 * i + c] = fma(part[f][4 * i + c], scale, acc[f][4 * i + c]);
+            }
+    }
+}
+"""
+
+_GGUF_HEADERS = {GGUF_Q8: _GGUF_Q8_HEADER, GGUF_Q6: _GGUF_Q6_HEADER}
 
 _WQB_ROPE_SOURCE = r"""
     using namespace omlx_nax;
@@ -820,8 +888,8 @@ _HEAD_BF16_SOURCE = r"""
 @cache
 def _pair_kernel(formats):
     header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
-    if formats == GGUF_Q8_PAIR:
-        header += gguf_header() + _GGUF_Q8_HEADER
+    if formats in (GGUF_Q8_PAIR, GGUF_Q6_PAIR):
+        header += gguf_header() + _GGUF_HEADERS[formats[0]]
         input_names = ["x", "wa", "wb"]
     else:
         input_names = ["x", "wa", "sa", "ba", "wb", "sb", "bb"]
@@ -839,8 +907,8 @@ def _pair_kernel(formats):
 def _wqb_kernel(fmt):
     header = _HEADER + _nax_role_macros((("W", fmt),))
     input_names = ["x", "w", "sc", "bi", "cosv", "sinv"]
-    if fmt == GGUF_Q8:
-        header += gguf_header() + _GGUF_Q8_HEADER
+    if fmt in _GGUF_HEADERS:
+        header += gguf_header() + _GGUF_HEADERS[fmt]
         input_names = ["x", "w", "cosv", "sinv"]
     tag = format_tag((fmt,))
     return mx.fast.metal_kernel(
@@ -937,7 +1005,7 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     na, k = int(a.weight.shape[0]), int(a.input_dims)
     nb_rows = 0 if b is None else int(b.weight.shape[0])
     if a.mode == "gguf":
-        formats = GGUF_Q8_PAIR
+        formats = GGUF_Q6_PAIR if a.qtype == GGUF_Q6[1] else GGUF_Q8_PAIR
         s = 8
         inputs = [x, a.weight, a.weight if b is None else b.weight]
     else:
@@ -969,12 +1037,12 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     nq, k = c.n_heads * c.head_dim, c.q_lora_rank
     wq_b = att.wq_b
     if wq_b.mode == "gguf":
-        fmt = GGUF_Q8
+        fmt = GGUF_Q6 if wq_b.qtype == GGUF_Q6[1] else GGUF_Q8
         inputs = [qrq, wq_b.weight, cos, sin]
     else:
         fmt = raw_weight_format(wq_b)
         inputs = [qrq.astype(mx.bfloat16), wq_b.weight, wq_b.scales, _biases(wq_b), cos, sin]
-    s = _k_split(nq, k // fmt[2])
+    s = 8 if fmt == GGUF_Q6 else _k_split(nq, k // fmt[2])
     return _wqb_kernel(fmt)(
         inputs=inputs,
         template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],

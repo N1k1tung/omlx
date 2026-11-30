@@ -879,20 +879,23 @@ def test_gguf_attention_matrix_precision_and_row_consistency(qtype, dtype, monke
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-def test_gguf_q8_attention_pair_nax_precision_and_row_consistency(monkeypatch):
+@pytest.mark.parametrize("qtype", [8, 14])
+def test_gguf_attention_pair_nax_precision_and_row_consistency(qtype, monkeypatch):
     from omlx.patches.deepseek_v41 import decode_fused as df
 
     width = 512
+    block, size, _ = FORMATS[qtype]
+    scale_offset = 208 if qtype == 14 else 0
     projections = []
     for rows in (64, 32):
-        raw, rng = packed(8, (rows, width), rows)
-        blocks = raw.reshape(rows, width // 32, 34)
+        raw, rng = packed(qtype, (rows, width), rows)
+        blocks = raw.reshape(rows, width // block, size)
         scales = rng.uniform(0.001, 0.02, blocks.shape[:2]).astype("<f2")
-        blocks[..., :2] = scales[..., None].view(np.uint8)
-        projections.append(GGUFProjection(mx.array(raw), qtype=8, input_dims=width))
+        blocks[..., scale_offset : scale_offset + 2] = scales[..., None].view(np.uint8)
+        projections.append(GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width))
     x = mx.array(rng.normal(size=(16, width)), dtype=mx.bfloat16)
     monkeypatch.setattr(
-        df.DL, "kernel", lambda *args: pytest.fail("Expected the Q8_0 NAX kernel")
+        df.DL, "kernel", lambda *args: pytest.fail("Expected the packed NAX kernel")
     )
     wide = df.gemv_fp8_nb(x, *projections, mma=True)
     for rows in (1, 6):
@@ -902,30 +905,33 @@ def test_gguf_q8_attention_pair_nax_precision_and_row_consistency(monkeypatch):
     inputs = np.asarray(x.astype(mx.float32), dtype=np.float64)
     for projection, full in zip(projections, wide):
         shape = (projection.output_dims, width)
-        weights = np.asarray(dequantize(projection.weight, 8, shape, mx.float32), dtype=np.float64)
+        weights = np.asarray(
+            dequantize(projection.weight, qtype, shape, mx.float32), dtype=np.float64
+        )
         reference = inputs @ weights.T
         tolerance = width * 2**-23 * (abs(inputs) @ abs(weights).T) + 2**-8 * abs(reference)
         assert np.all(abs(np.asarray(full.astype(mx.float32)) - reference) <= tolerance)
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-def test_gguf_q8_single_attention_nax_precision_and_row_consistency(monkeypatch):
-    width = 512
-    raw, rng = packed(8, (64, width), 117)
-    projection = GGUFProjection(mx.array(raw), qtype=8, input_dims=width)
+@pytest.mark.parametrize("qtype", [8, 14])
+def test_gguf_single_attention_nax_precision_and_row_consistency(qtype, monkeypatch):
+    width = 1280 if qtype == 14 else 512
+    raw, rng = packed(qtype, (64, width), 117)
+    projection = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width)
     att = SimpleNamespace(wq_b=projection)
     c = SimpleNamespace(n_heads=2, head_dim=32, rope_head_dim=8, q_lora_rank=width)
     x = mx.array(rng.normal(size=(16, width)), dtype=mx.bfloat16)
     cos, sin = mx.zeros((16, 4)), mx.ones((16, 4))
     monkeypatch.setattr(
-        df.DL, "kernel", lambda *args: pytest.fail("Expected the Q8_0 NAX kernel")
+        df.DL, "kernel", lambda *args: pytest.fail("Expected the packed NAX kernel")
     )
 
     wide, unused = df.gemv_fp8_nb(x, projection, mma=True)
     assert unused is None
     inputs = np.asarray(x.astype(mx.float32), dtype=np.float64)
     weights = np.asarray(
-        dequantize(projection.weight, 8, (64, width), mx.float32), dtype=np.float64
+        dequantize(projection.weight, qtype, (64, width), mx.float32), dtype=np.float64
     )
     reference = inputs @ weights.T
     tolerance = width * 2**-23 * (abs(inputs) @ abs(weights).T) + 2**-8 * abs(reference)

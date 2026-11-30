@@ -725,7 +725,7 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
         mma = b_n >= 6 if gguf else DM.use_mma(b_n)
     use_tile = affine or (mma and (gguf or formats == (DM.MXFP8, DM.MXFP8)))
     gguf_nax = (
-        formats == DN.GGUF_Q8_PAIR
+        formats in (DN.GGUF_Q8_PAIR, DN.GGUF_Q6_PAIR)
         and 1 <= b_n <= DN.MAX_ROWS
         and x.dtype == mx.bfloat16
         and na % 32 == nb % 32 == k % 256 == 0
@@ -799,7 +799,7 @@ def wqb_rope_nb(att, qrq, cos, sin, c, mma):
     affine = _affine((fmt,))
     if affine or (mma and (fmt[0] == "gguf" or fmt == DM.MXFP8)):
         gguf_nax = (
-            fmt == DN.GGUF_Q8
+            fmt in (DN.GGUF_Q8, DN.GGUF_Q6)
             and 1 <= b_n <= DN.MAX_ROWS
             and qrq.dtype == mx.bfloat16
             and nq % 32 == c.q_lora_rank % 256 == 0
