@@ -523,7 +523,8 @@ def test_gguf_fused_moe_keeps_unquantized_activations(formats, rows):
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-def test_gguf_shared_nax_matches_across_verify_widths():
+@pytest.mark.parametrize("shared_qtype", [8, 13])
+def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype):
     from test_deepseek_v41 import tiny
 
     from omlx.patches.deepseek_v41 import decode_moe as dm
@@ -537,7 +538,11 @@ def test_gguf_shared_nax_matches_across_verify_widths():
     moe = MoE(c)
     for name, qt in zip(("w1", "w3", "w2"), (16, 16, 22)):
         setattr(moe.experts, name, gguf_module(getattr(moe.experts, name), qt, 92 + qt))
-        setattr(moe.shared_experts, name, gguf_module(getattr(moe.shared_experts, name), 8, 71 + qt))
+        setattr(
+            moe.shared_experts,
+            name,
+            gguf_module(getattr(moe.shared_experts, name), shared_qtype, 71 + qt),
+        )
     x = mx.random.normal((6, c.dim)).astype(mx.bfloat16)
     out, ids, weights = dm.fused_decode_moe_nb(moe, x, c, reuse_routes=True)
     _, stock_ids, stock_weights = dm.fused_decode_moe_nb(moe, x, c, mma=False)

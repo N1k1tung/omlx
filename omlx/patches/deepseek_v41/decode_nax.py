@@ -19,6 +19,8 @@ Numerics and batch invariance:
   scale.
 - GGUF Q8_0 and Q6_K codes are signed integers, exact in bfloat16_t. FP32
   accumulation applies the original scale after each 32- or 16-element dot.
+- GGUF Q5_K keeps its 32-element code dot and activation sum separate, applying
+  the original scale and minimum in FP32.
 - The K split S depends on the matrix shape and the GPU, never on NB, so every
   row gets identical bits at NB = 1 and inside any multi-row decode or verify batch.
 """
@@ -38,6 +40,7 @@ MAX_ROWS = 16
 ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
 GGUF_Q8 = ("gguf", 8, 32)
+GGUF_Q5 = ("gguf", 13, 256)
 GGUF_Q6 = ("gguf", 14, 256)
 GGUF_Q8_PAIR = (GGUF_Q8, GGUF_Q8)
 GGUF_Q6_PAIR = (GGUF_Q6, GGUF_Q6)
@@ -526,7 +529,7 @@ def _nax_role_macros(roles):
     lines = []
     for role, (mode, bits, gs) in roles:
         if mode == "gguf":
-            quant = "q6" if bits == GGUF_Q6[1] else "q8"
+            quant = {8: "q8", 13: "q5", 14: "q6"}[bits]
             call = f"{quant}_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
         elif mode == "affine":
             call = f"aff_nax_accum<K_, {bits}, {gs}, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
@@ -693,7 +696,85 @@ inline void q6_nax_accum(
 }
 """
 
-_GGUF_HEADERS = {GGUF_Q8: _GGUF_Q8_HEADER, GGUF_Q6: _GGUF_Q6_HEADER}
+_GGUF_Q5_HEADER = r"""
+template <int K, int S, int NB>
+inline void q5_nax_accum(
+    const device bfloat16_t* x, const device uchar* packed, int n0, int sg,
+    int fm, int fn, int q4,
+    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
+{
+    using Frag = omlx_nax::BaseNAXFrag;
+    constexpr int BLOCKS = K / 256;
+    const device block_q5_K* w = reinterpret_cast<const device block_q5_K*>(packed);
+    const device bfloat16_t* xrow[2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i)
+        xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 8 * q4;
+    acc[0] = Frag::dtype_frag_t<float>(0);
+    acc[1] = Frag::dtype_frag_t<float>(0);
+
+    for (int g = sg; g < BLOCKS * 8; g += S) {
+        const uint block = g / 8, sub = g % 8;
+        float codes[2][2][8];
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f)
+            for (int i = 0; i < 2; ++i) {
+                const ulong row = n0 + 16 * f + fm + 8 * i;
+                const device uchar* p = reinterpret_cast<const device uchar*>(w + row * BLOCKS + block);
+                float factors[2];
+                gguf_decode8<13, true>(p, 32 * sub + 8 * q4, codes[f][i], factors);
+            }
+        Frag::dtype_frag_t<float> part[2] = {Frag::dtype_frag_t<float>(0), Frag::dtype_frag_t<float>(0)};
+        float xsum[2] = {0.0f, 0.0f};
+        OMLX_NAX_UNROLL
+        for (int j = 0; j < 2; ++j) {
+            Frag::dtype_frag_t<bfloat16_t> a, b[2];
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const auto xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 32 * g + 4 * j);
+                xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
+                OMLX_NAX_UNROLL
+                for (int c = 0; c < 4; ++c) {
+                    a[4 * i + c] = xv[c];
+                    b[0][4 * i + c] = bfloat16_t(codes[0][i][4 * j + c]);
+                    b[1][4 * i + c] = bfloat16_t(codes[1][i][4 * j + c]);
+                }
+            }
+            Frag::mma(part[0], part[1], a, metal::false_type{}, b[0], b[1], metal::true_type{});
+        }
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            xsum[i] += simd_shuffle_xor(xsum[i], 1u);
+            xsum[i] += simd_shuffle_xor(xsum[i], 8u);
+        }
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f)
+            for (int c = 0; c < 4; ++c) {
+                const ulong row = n0 + 16 * f + fn + c;
+                const device block_q5_K* p = w + row * BLOCKS + block;
+                const uchar2 scale_min = get_scale_min_k4_just2(sub, 0, p->scales);
+                const float scale = float(p->d) * float(scale_min[0]);
+                const float bias = -float(p->dmin) * float(scale_min[1]);
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i)
+                    acc[f][4 * i + c] = fma(scale, part[f][4 * i + c], fma(bias, xsum[i], acc[f][4 * i + c]));
+            }
+    }
+}
+"""
+
+_GGUF_HEADERS = {
+    GGUF_Q8: _GGUF_Q8_HEADER,
+    GGUF_Q5: _GGUF_Q5_HEADER,
+    GGUF_Q6: _GGUF_Q6_HEADER,
+}
+GGUF_SHARED_UP_HEADERS = {
+    fmt: tile_header + _nax_role_macros((("S1", fmt), ("S3", fmt)))
+    for fmt, tile_header in (
+        (GGUF_Q8, GGUF_Q8_TILE_HEADER),
+        (GGUF_Q5, NAX_TILE_HEADER + _REDUCE_HEADER + _GGUF_Q5_HEADER),
+    )
+}
 
 _WQB_ROPE_SOURCE = r"""
     using namespace omlx_nax;
@@ -934,8 +1015,8 @@ def _woa_kernel():
 @cache
 def _shared_down_kernel(fmt, reuse_routes=False):
     header = _HEADER + _nax_role_macros((("S2", fmt),))
-    if fmt == GGUF_Q8:
-        header += gguf_header() + _GGUF_Q8_HEADER
+    if fmt in _GGUF_HEADERS:
+        header += gguf_header() + _GGUF_HEADERS[fmt]
     if reuse_routes:
         header += "\n#define GGUF_REUSE_ROUTES\n"
     tag = format_tag((fmt,))
