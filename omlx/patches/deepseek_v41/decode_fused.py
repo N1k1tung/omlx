@@ -1213,7 +1213,9 @@ def _gguf_block(blk, h, pre, caches, shareds, starts, c):
     rows = bn * rn
     pair_tiles = exact or rows >= 4
     tiles = exact or rows >= 6
-    if att.wo_a.weight.dtype == mx.bfloat16:
+    wo_a = att.wo_a
+    dense_wo_a = getattr(wo_a, "_dense", wo_a.weight)
+    if dense_wo_a.dtype == mx.bfloat16:
         qa, kv_in = gemv_fp8_nb(x, att.wq_a, att.wkv, mma=pair_tiles)
         ratio = c.compress_ratios[att._layer]
         positions = [start + j for start in starts for j in range(rn)]
@@ -1243,11 +1245,15 @@ def _gguf_block(blk, h, pre, caches, shareds, starts, c):
             )[None]
         else:
             oq = _verify_attention_nb(att, x, qr, q, packed, cos, sin, caches, shareds, starts, rn, c)
-        # Attention's output quantization is unchanged. GGUF wo_a remains the
-        # original BF16 tensor; the following wo_b input is not FP8-rounded.
         grouped = oq.astype(mx.bfloat16).reshape(bn, rn, c.o_groups, -1)
-        weight = att.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
-        latent = mx.einsum("bsgd,grd->bsgr", grouped, weight).reshape(bn * rn, -1)
+        latent = (
+            DN.gguf_wo_a_nax(grouped.reshape(rows, c.o_groups, -1), wo_a)
+            if exact and getattr(wo_a, "mode", None) == "gguf"
+            else None
+        )
+        if latent is None:
+            weight = dense_wo_a.reshape(c.o_groups, c.o_lora_rank, -1)
+            latent = mx.einsum("bsgd,grd->bsgr", grouped, weight).reshape(rows, -1)
         attn = gemv_fp8_nb(latent, att.wo_b, mma=tiles)[0]
     else:
         x = x.reshape(bn, rn, dim)

@@ -39,16 +39,16 @@ def row_bytes(width, qtype):
     return width // block * size
 
 
-def dense_weight(name):
+def dense_weight(name, qtype=None, *, nax=False):
     return name in (
         "language_model.head.weight",
         "language_model.embed.weight",
-    ) or name.endswith(".wo_a.weight")
+    ) or (name.endswith(".wo_a.weight") and not dual_weight(name, qtype, nax=nax))
 
 
-def dual_weight(name):
+def dual_weight(name, qtype=None, *, nax=False):
     """Projections the fused decode kernels read packed and prefill reads dense."""
-    return name.endswith(
+    return (nax and qtype == 8 and name.endswith(".attn.wo_a.weight")) or name.endswith(
         (
             ".attn.wq_a.weight",
             ".attn.wkv.weight",
@@ -253,6 +253,8 @@ def iter_weights(folder, source, raw, mapping, expected_shapes, preserve_mtp):
     import mlx.core as mx
     import numpy as np
 
+    from omlx.custom_kernels.nax import is_nax_available
+
     from .convert import iter_source_weights
     from .gguf_quant import dequantize
     from .storage import decode_array
@@ -290,6 +292,7 @@ def iter_weights(folder, source, raw, mapping, expected_shapes, preserve_mtp):
     for filename in set(extras.values()):
         if not (source / filename).is_file():
             raise FileNotFoundError(source / filename)
+    nax = is_nax_available()
     for t in tensors:
         name, shape, qtype = target_name(t["name"]), t["shape"], t["qtype"]
         with t["file"].open("rb") as reader:
@@ -307,14 +310,14 @@ def iter_weights(folder, source, raw, mapping, expected_shapes, preserve_mtp):
             value = decode_array(value.view(dtype).reshape(shape), tag)
         else:
             value = mx.array(value.reshape(*shape[:-1], row_bytes(shape[-1], qtype)))
-            if dense_weight(name):
+            if dense_weight(name, qtype, nax=nax):
                 value = dequantize(value, qtype, shape)
             else:
                 spec = {
                     name.removesuffix(".weight"): dict(
                         qtype=qtype,
                         input_dims=shape[-1],
-                        dense=dual_weight(name),
+                        dense=dual_weight(name, qtype, nax=nax),
                     )
                 }
         values = {name: value}

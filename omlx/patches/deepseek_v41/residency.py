@@ -123,6 +123,8 @@ def _estimate(model_path, signature):
         if gguf:
             from math import prod
 
+            from omlx.custom_kernels.nax import is_nax_available
+
             from .config import ModelConfig
             from .gguf import (
                 FORMATS,
@@ -133,15 +135,18 @@ def _estimate(model_path, signature):
                 target_name,
             )
 
+            nax = is_nax_available()
             base = sum(
                 (
                     prod(t["shape"]) * 2
-                    if t["qtype"] in FORMATS and dense_weight(target_name(t["name"]))
+                    if t["qtype"] in FORMATS
+                    and dense_weight(target_name(t["name"]), t["qtype"], nax=nax)
                     else t["size"]
                 )
                 + (
                     prod(t["shape"]) * 2
-                    if t["qtype"] in FORMATS and dual_weight(target_name(t["name"]))
+                    if t["qtype"] in FORMATS
+                    and dual_weight(target_name(t["name"]), t["qtype"], nax=nax)
                     else 0
                 )
                 for t in backbone_tensors(gguf["path"], ModelConfig.from_dict(config))

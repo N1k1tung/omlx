@@ -1052,6 +1052,109 @@ def _head_bf16_kernel():
 
 
 @cache
+def _gguf_wo_a_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_gguf_grouped_wo_a_q8",
+        input_names=["x", "w"],
+        output_names=["y"],
+        header=_HEADER + gguf_header(),
+        source=r"""
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+    constexpr int GROUPS = K / 64;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const short2 coord = Frag::get_coord();
+    const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
+    const int n0 = int(threadgroup_position_in_grid.x) * 32;
+
+    const device uchar* wrow[2][2];
+    OMLX_NAX_UNROLL
+    for (int f = 0; f < 2; ++f)
+        for (int i = 0; i < 2; ++i)
+            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 32) * 34;
+    const device bfloat16_t* xrow[2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i)
+        xrow[i] = x + (ulong(min(fm + 8 * i, NB - 1)) * G + n0 / R) * K + 16 * q4;
+
+    Frag::dtype_frag_t<float> acc[2] = {
+        Frag::dtype_frag_t<float>(0), Frag::dtype_frag_t<float>(0),
+    };
+    for (int g = sg; g < GROUPS; g += S) {
+        OMLX_NAX_UNROLL
+        for (int pair = 0; pair < 2; ++pair) {
+            const uint k0 = 64 * g + 16 * q4 + 8 * pair;
+            Frag::dtype_frag_t<bfloat16_t> B[2][2];
+            OMLX_NAX_UNROLL
+            for (int f = 0; f < 2; ++f)
+                for (int i = 0; i < 2; ++i) {
+                    float values[8];
+                    gguf_decode8<8>(wrow[f][i] + (k0 / 32) * 34, k0 % 32, values);
+                    OMLX_NAX_UNROLL
+                    for (int j = 0; j < 8; ++j)
+                        B[j / 4][f][4 * i + j % 4] = bfloat16_t(values[j]);
+                }
+            OMLX_NAX_UNROLL
+            for (int j = 0; j < 2; ++j) {
+                Frag::dtype_frag_t<bfloat16_t> A;
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i) {
+                    const auto xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 64 * g + 8 * pair + 4 * j);
+                    OMLX_NAX_UNROLL
+                    for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+                }
+                Frag::mma(acc[0], acc[1], A, metal::false_type{}, B[j][0], B[j][1], metal::true_type{});
+            }
+        }
+    }
+
+    threadgroup float red[(S - 1) * 2 * 8 * 32];
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int r = fm + 8 * i;
+            if (r < NB) {
+                device bfloat16_t* yp = y + ulong(r) * N + n0 + fn;
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c)
+                        yp[16 * f + c] = bfloat16_t(acc[f][4 * i + c]);
+            }
+        }
+    }
+""",
+    )
+
+
+def gguf_wo_a_nax(x, projection):
+    """Project grouped BF16 inputs using the original Q8_0 weights."""
+    rows, groups, width = x.shape
+    outputs = projection.output_dims
+    split = 8
+    if (
+        projection.qtype != GGUF_Q8[1]
+        or not 1 <= rows <= 6
+        or outputs % (groups * 32)
+        or width % (split * 64)
+        or not nax_enabled()
+    ):
+        return None
+    return _gguf_wo_a_kernel()(
+        inputs=[x, projection.weight],
+        template=[
+            ("G", groups), ("R", outputs // groups), ("N", outputs),
+            ("K", width), ("NB", rows), ("S", split),
+        ],
+        grid=(outputs * split, 1, 1),
+        threadgroup=(32 * split, 1, 1),
+        output_shapes=[(rows, outputs)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+@cache
 def _dummy(dtype):
     a = mx.zeros((8,), dtype)
     mx.eval(a)

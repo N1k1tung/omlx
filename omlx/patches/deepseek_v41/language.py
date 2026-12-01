@@ -492,7 +492,7 @@ class Attention(nn.Module):
         grouped = rope(
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
-        weight = self.wo_a.weight
+        weight = getattr(self.wo_a, "_dense", self.wo_a.weight)
         if isinstance(self.wo_a, nn.QuantizedLinear):
             weight = mx.dequantize(
                 weight,

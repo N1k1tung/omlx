@@ -179,6 +179,8 @@ def test_load_without_final_shard_retains_original_engram(
     folder.mkdir()
     inverse = {v: k for k, v in _ROOT.items()}
     inverse_layer = {v: k for k, v in _LAYER.items()}
+    wo_a_name = "language_model.layers.0.attn.wo_a.weight"
+    wo_a_shape = reference.language_model.layers[0].attn.wo_a.weight.shape
     tensors, expected_packed = [], {}
     for name, value in tree_flatten(reference.parameters()):
         if (
@@ -200,6 +202,10 @@ def test_load_without_final_shard_retains_original_engram(
             qtype = {"w1": 16, "w2": 22, "w3": 19}[name.split(".")[-2]]
             raw, _ = packed(qtype, value.shape, len(tensors))
             expected_packed[name] = raw
+        elif name == wo_a_name:
+            qtype = 8
+            wo_a_raw, _ = packed(qtype, value.shape, len(tensors))
+            raw = wo_a_raw
         tensors.append((ggname, value.shape, qtype, raw.tobytes()))
     count = len(tensors) + 1
     part(folder, 0, 3, count, [], reference.config)
@@ -216,6 +222,9 @@ def test_load_without_final_shard_retains_original_engram(
     )
     table_bytes = reference.language_model.layers[0].engram.embed.weight.nbytes
     expected_bytes = sum(len(t[3]) for t in tensors) + extra_bytes + table_bytes
+    expected_bytes += 2 * np.prod(wo_a_shape)
+    if not is_nax_available():
+        expected_bytes -= wo_a_raw.nbytes
     assert estimate.resident_bytes == int(expected_bytes * 1.05)
     assert estimate.engram_bytes == table_bytes
     assert estimate_model_size(dest) == estimate.resident_bytes
@@ -231,6 +240,12 @@ def test_load_without_final_shard_retains_original_engram(
         for name, raw in expected_packed.items():
             value = dict(tree_flatten(model.parameters()))[name]
             np.testing.assert_array_equal(value, raw)
+        wo_a = model.language_model.layers[0].attn.wo_a
+        if is_nax_available():
+            np.testing.assert_array_equal(wo_a.weight, wo_a_raw)
+        expected_wo_a = dequantize(mx.array(wo_a_raw), 8, wo_a_shape)
+        dense_wo_a = getattr(wo_a, "_dense", wo_a.weight)
+        assert mx.array_equal(dense_wo_a.view(mx.uint16), expected_wo_a.view(mx.uint16)).item()
         table = model.language_model.layers[0].engram.embed
         ids = mx.array([0, 3, 71])
         np.testing.assert_array_equal(
@@ -637,6 +652,9 @@ def test_gguf_fused_block_and_mtp_verify_match_unfused(
     object.__setattr__(blk, "_omlx_verify_exact", exact)
     for n in ("wq_a", "wkv", "wq_b", "wo_b"):
         setattr(blk.attn, n, gguf_module(getattr(blk.attn, n), 8, 11))
+    wo_a = blk.attn.wo_a.weight
+    raw, _ = packed(8, wo_a.shape, 107)
+    blk.attn.wo_a = GGUFProjection(mx.array(raw), qtype=8, input_dims=wo_a.shape[-1], dense=True)
     for n, qt in zip(("w1", "w3", "w2"), (19, 16, 22)):
         setattr(
             blk.ffn.experts, n, gguf_module(getattr(blk.ffn.experts, n), qt, 71 + qt)
@@ -1059,6 +1077,22 @@ def test_gguf_dense_copy_stays_out_of_parameters_and_matches_packed():
         assert dual_weight(name)
     assert not dual_weight("language_model.layers.0.ffn.experts.w1.weight")
     assert not dual_weight("language_model.layers.0.attn.wo_a.weight")
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+def test_gguf_grouped_wo_a_preserves_bf16_coefficients_and_row_order():
+    raw, rng = packed(8, (64, 512), 20503)
+    weight = GGUFProjection(mx.array(raw), qtype=8, input_dims=512, dense=True)
+    x = mx.array(rng.integers(-2, 3, size=(7, 2, 512)), dtype=mx.bfloat16)
+    w = np.asarray(weight._dense.astype(mx.float32), dtype=np.float64).reshape(2, 32, 512)
+    inputs = np.asarray(x.astype(mx.float32), dtype=np.float64)
+    result = np.einsum("bgd,grd->bgr", inputs[:6], w).reshape(6, 64)
+    expected = mx.array(result, dtype=mx.bfloat16)
+    actual = df.DN.gguf_wo_a_nax(x[:6], weight)
+    np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+    one = df.DN.gguf_wo_a_nax(x[5:6], weight)
+    np.testing.assert_array_equal(one.view(mx.uint16), actual[-1:].view(mx.uint16))
+    assert df.DN.gguf_wo_a_nax(x, weight) is None
 
 
 def test_gguf_swiglu_fusion_matches_the_fp32_reference():
