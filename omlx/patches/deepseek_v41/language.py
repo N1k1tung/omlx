@@ -325,14 +325,7 @@ class Indexer(nn.Module):
             return idx
         candidates = self.candidate_rows(shared["candidates"])
         scores = packed_index_scores(q, key, weights, start, ratio, candidates)
-        count = min(c.index_topk, scores.shape[-1])
-        if q.shape[1] <= 8:
-            return index_select(scores, count, candidates)
-        order = mx.argsort(-scores, axis=-1)[..., :count].astype(mx.int32)
-        valid = mx.take_along_axis(scores, order, axis=-1) > -float("inf")
-        idx = mx.take_along_axis(candidates, order, -1)
-        # Keep chronological order; invalid slots are masked by attention.
-        return mx.sort(mx.where(valid, idx, -1), axis=-1)
+        return index_select(scores, min(c.index_topk, scores.shape[-1]), candidates)
 
     def __call__(self, x, qr, latent, cache, shared, start, ratio, latent_start=None):
         c = self._config
