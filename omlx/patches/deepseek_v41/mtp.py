@@ -198,7 +198,10 @@ class DSparkMixin:
         inputs, snapshots, before, verify_states = stash
         if inputs.shape[1] != num_drafts + 1:
             return False
-        if any(item.size() != before + inputs.shape[1] for item in cache):
+        items = list(cache) + self._loop_pass_caches(cache)
+        if len(snapshots) != len(items):
+            return False
+        if any(item.size() != before + inputs.shape[1] for item in items):
             return False
         cache[0]._mtp_draft_stash = None
         if accepted == num_drafts:
@@ -211,7 +214,7 @@ class DSparkMixin:
         if self._hasher is not None:
             _, history = self._hasher(inputs[:, :count], snapshots[0][0][6])
         for i, (item, snapshot, state) in enumerate(
-            zip(cache, snapshots, verify_states)
+            zip(items, snapshots, verify_states)
         ):
             _, padding, lengths = snapshot
             window_end = min(before, self._config.window_size) + count
@@ -233,7 +236,7 @@ class DSparkMixin:
                 item[6] = mx.array(history, mx.int64)
             item.left_padding, item.lengths = padding, lengths
             item.advance(count)
-        mx.eval([item.state for item in cache])
+        mx.eval([item.state for item in items])
         return True
 
     def __call__(
@@ -264,8 +267,10 @@ class DSparkMixin:
                 raise ValueError("DSpark verification requires text decode rows")
             if rows == 1:
                 before = cache[0].size()
-                snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
-                verify_states = [{} for _ in cache]
+                loop_caches = self._loop_pass_caches(cache)
+                items = list(cache) + loop_caches
+                snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in items]
+                verify_states = [{} for _ in items]
             else:
                 # Several requests' blocks in one forward: each row keeps the rollback
                 # record its own verify forward would leave (see mtp_verify_rows).
