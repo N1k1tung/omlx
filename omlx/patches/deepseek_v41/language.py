@@ -22,7 +22,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.utils.hardware import get_max_working_set_bytes
 
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
-from . import decode_fused, growth
+from . import decode_fused, growth, loop
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
 from .activation import (
     quantize_paired_swiglu_activation,
@@ -381,9 +381,21 @@ class Attention(nn.Module):
         positions = mx.arange(start, start + length)
         rope_positions = range(start, start + length)
         query, kv_input = self._input_projections(x)
+        loop_lora = self.__dict__.get("_loop_lora") if loop.LORA.part != "off" else None
+        if loop_lora is not None:
+            if "wq_a" in loop_lora:
+                query = query + loop.lora_delta(x, loop_lora["wq_a"], query.dtype,
+                                                loop.LORA.scale)
+            if "wkv" in loop_lora:
+                kv_input = kv_input + loop.lora_delta(x, loop_lora["wkv"], kv_input.dtype,
+                                                      loop.LORA.scale)
         qr = self.q_norm(query)
+        q_pre = self.wq_b(qr)
+        if loop_lora is not None and "wq_b" in loop_lora:
+            q_pre = q_pre + loop.lora_delta(qr, loop_lora["wq_b"], q_pre.dtype,
+                                            loop.LORA.scale)
         q = rope(
-            self.wq_b(qr).reshape(1, length, c.n_heads, c.head_dim),
+            q_pre.reshape(1, length, c.n_heads, c.head_dim),
             rope_positions,
             c,
             bool(ratio),
@@ -497,7 +509,17 @@ class Attention(nn.Module):
                 dtype=mx.bfloat16,
             )
         weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
-        return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
+        z = mx.einsum("bsgd,grd->bsgr", grouped, weight)
+        if loop_lora is not None and "wo_a" in loop_lora:
+            a8, b8 = loop_lora["wo_a"]
+            z = z + mx.einsum(
+                "bsgr,grd->bsgd", mx.einsum("bsgd,gdr->bsgr", grouped, a8), b8
+            ).astype(z.dtype)
+        flat = z.flatten(-2)
+        y = self.wo_b(flat)
+        if loop_lora is not None and "wo_b" in loop_lora:
+            y = y + loop.lora_delta(flat, loop_lora["wo_b"], y.dtype, loop.LORA.scale)
+        return y
 
 
 class Expert(nn.Module):
@@ -1013,6 +1035,7 @@ class Block(nn.Module):
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
+            and not loop.LORA.active
             and decode_fused.supported(self, self._config)
         ):
             return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
@@ -1112,6 +1135,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
         self.configure_mtp(config.preserve_mtp and is_mtp_active(), get_mtp_depth())
         self._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+        self._loop = None
 
     def make_dspark_cache(self):
         from .dspark import make_cache
@@ -1238,6 +1262,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
 
         Batches wider than the fused kernels are split into MAX_BATCH-row chunks.
         """
+        if self._ensure_loop() is not None:
+            return False
         b_n = input_ids.shape[0]
         if not (
             input_ids.shape[1] == 1
@@ -1494,6 +1520,87 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return logits, mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
         return logits
 
+    def _ensure_loop(self):
+        """Load the loop adapter on first use, after the weights are in place."""
+        if self._loop is None:
+            self._loop = loop.configure(self)
+        return self._loop
+
+    def _pass_cache(self, item):
+        """A feedback pass's cache for one layer: its own 128-token window and
+        index keys. The prelude's compressed KV stays shared and read-only."""
+        cache = item.__dict__.get("_loop_pass")
+        if cache is None:
+            cache = DeepseekV41Cache(0)
+            item.__dict__["_loop_pass"] = cache
+        return cache
+
+    def _forward_looped(self, input_ids, cache, skip_logits):
+        """Looped forward for one request: prelude -> core x depth -> coda -> head.
+
+        Every feedback pass restarts from the prelude output and reads the previous
+        pass only through the WorkspaceEntry; each visit owns its cache state.
+        """
+        if input_ids.shape[0] != 1:
+            raise ValueError("The looped prototype runs one request at a time")
+        c = self._config
+        spec = self._loop["spec"]
+        entry = self._loop["entry"]
+        prelude, core, coda = spec.split()
+        if len(cache) != len(self.pipeline_layers):
+            raise ValueError("DeepSeek V4.1 cache layer count mismatch")
+        start = cache[0].size()
+        length = input_ids.shape[1]
+        h = self.embed(input_ids)
+        hashes, history = None, None
+        if self._hasher is not None:
+            hashes, history = self._hasher(input_ids, cache[0][6], None)
+            if history is not None:
+                cache[0][6] = mx.array(history, mx.int64)
+        h = mx.repeat(h[..., None, :], c.hc_mult, -2)
+        pre = mx.broadcast_to(
+            (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
+        )
+        engram_ids = list(c.engram_layer_ids)
+        shared = {}
+        loop.LORA.part = "off"
+        for i in prelude:
+            layer = self.layers[i]
+            if "engram" in layer:
+                h = layer.engram(h, hashes[:, :, engram_ids.index(i)], None)
+            h, pre = layer(h, pre, cache[i], shared, start, None)
+            cache[i][0] = mx.array([start + length], mx.int32)
+        anchor = (h, pre)
+        states = []
+        pass_caches = [self._pass_cache(item) for item in cache]
+        for p in range(loop.LORA.depth):
+            if p:
+                h = loop.entry_apply(anchor[0], h, loop.entry_for(spec, entry, p))
+                pre = anchor[1]
+                loop.LORA.part = "core"
+                use = pass_caches
+            else:
+                loop.LORA.part = "off"
+                use = cache
+            for i in core:
+                h, pre = self.layers[i](h, pre, use[i], shared, start, None)
+                use[i][0] = mx.array([start + length], mx.int32)
+            states.append(h)
+        if loop.LORA.cd_omega and len(states) > 1:
+            ref = states[0] if loop.LORA.cd_ref == "first" else states[-2]
+            h = loop.loop_cd(h, ref, loop.LORA.cd_omega)
+        loop.LORA.part = "coda" if len(states) > 1 else "off"
+        for i in coda:
+            h, pre = self.layers[i](h, pre, cache[i], shared, start, None)
+            cache[i][0] = mx.array([start + length], mx.int32)
+        loop.LORA.part = "off"
+        logits = self._stage_output(h, pre, skip_logits)
+        for item in cache:
+            item.advance(1)
+        for item in pass_caches:
+            item.advance(1)
+        return logits
+
     def _forward(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
     ):
@@ -1513,6 +1620,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             raise ValueError(
                 "DeepSeek V4.1 requires its tokenizer-derived Engram token map"
             )
+        if self._ensure_loop() is not None:
+            if inputs_embeds is not None:
+                raise ValueError("The looped prototype needs input ids, not embeddings")
+            if kwargs.get("return_dspark_hidden") or kwargs.get("mtp_verify_states") is not None:
+                raise ValueError("The looped prototype does not support draft capture or verify")
+            return self._forward_looped(input_ids, cache, skip_logits)
         masks = cache[0].make_mask(input_ids.shape[1])
         capture = bool(kwargs.get("return_dspark_hidden", False))
         if self._batched_decode_ok(input_ids, cache, masks, inputs_embeds, capture, kwargs):
