@@ -1557,7 +1557,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             item.__dict__["_loop_pass"] = cache
         return cache
 
-    def _forward_looped(self, input_ids, cache, skip_logits):
+    def _forward_looped(self, input_ids, cache, skip_logits, capture=False):
         """Looped forward: prelude -> core x depth -> coda -> head, one row at a time.
 
         Every feedback pass restarts from the prelude output and reads the previous
@@ -1567,7 +1567,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         spec = self._loop["spec"]
         if len(cache) != len(self.pipeline_layers):
             raise ValueError("DeepSeek V4.1 cache layer count mismatch")
-        results, rows, pass_rows = [], [[] for _ in cache], [[] for _ in cache]
+        results, taps, rows, pass_rows = [], [], [[] for _ in cache], [[] for _ in cache]
         for row in range(input_ids.shape[0]):
             rc = [item.extract(row) for item in cache]
             rc1 = [
@@ -1576,9 +1576,16 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 else rc[i]
                 for i, item in enumerate(cache)
             ]
-            h, pre = self._loop_row(rc, rc1, input_ids[row : row + 1], spec,
-                                    self._loop["entry"])
+            h, pre, captured = self._loop_row(
+                rc, rc1, input_ids[row : row + 1], spec, self._loop["entry"]
+            )
             results.append(self._stage_output(h, pre, skip_logits))
+            if capture:
+                taps.append(
+                    mx.concatenate(
+                        [captured[i] for i in self._config.dspark_target_layer_ids], axis=-1
+                    )
+                )
             for i in range(len(cache)):
                 rows[i].append(rc[i])
                 pass_rows[i].append(rc1[i])
@@ -1589,7 +1596,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 cache_i = self._pass_cache(item)
                 cache_i.adopt_rows(pass_rows[i])
                 cache_i.advance(input_ids.shape[1])
-        return mx.concatenate(results, axis=0)
+        logits = mx.concatenate(results, axis=0)
+        if capture:
+            if not taps:
+                raise ValueError("Looped DSpark capture needs one request row")
+            return logits, mx.concatenate(taps, axis=0)
+        return logits
 
     def _loop_row(self, rc, rc1, ids, spec, entry):
         """One request's prelude -> core x depth -> coda chain over its visit caches."""
@@ -1610,6 +1622,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         )
         engram_ids = list(c.engram_layer_ids)
         shared = {}
+        captured = {}
+        targets = set(c.dspark_target_layer_ids)
         loop.LORA.part = "off"
         for i in prelude:
             layer = self.layers[i]
@@ -1640,10 +1654,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         loop.LORA.part = "coda" if len(states) > 1 else "off"
         for i in coda:
             h, pre = self.layers[i](h, pre, rc[i], shared, start, None)
+            if i in targets:
+                captured[i] = mx.mean(h, axis=2)
             mx.async_eval(h, pre)
             rc[i][0] = off
         loop.LORA.part = "off"
-        return h, pre
+        return h, pre, captured
 
     def _forward(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
@@ -1667,9 +1683,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if self._ensure_loop() is not None:
             if inputs_embeds is not None:
                 raise ValueError("The looped prototype needs input ids, not embeddings")
-            if kwargs.get("return_dspark_hidden") or kwargs.get("mtp_verify_states") is not None:
-                raise ValueError("The looped prototype does not support draft capture or verify")
-            return self._forward_looped(input_ids, cache, skip_logits)
+            if kwargs.get("mtp_verify_states") is not None:
+                raise NotImplementedError(
+                    "Looped MTP verify needs per-visit cache snapshots "
+                    "(see docs/looped-dsv41-mlx-assessment.md)"
+                )
+            return self._forward_looped(
+                input_ids, cache, skip_logits,
+                capture=bool(kwargs.get("return_dspark_hidden")),
+            )
         masks = cache[0].make_mask(input_ids.shape[1])
         capture = bool(kwargs.get("return_dspark_hidden", False))
         if self._batched_decode_ok(input_ids, cache, masks, inputs_embeds, capture, kwargs):
