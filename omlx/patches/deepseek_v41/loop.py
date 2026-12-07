@@ -63,35 +63,7 @@ class State:
     cd_omega = 0.0
     cd_ref = "prev"
     scale = LORA_SCALE
-
-
-class LoopLinear:
-    """A projection plus its rank-r delta, active only while LoRA.part matches."""
-
-    def __init__(self, orig, ab, part):
-        object.__setattr__(self, "_orig", orig)
-        object.__setattr__(self, "_ab", ab)
-        object.__setattr__(self, "_part", part)
-
-    def __call__(self, x, *args, **kwargs):
-        y = self._orig(x, *args, **kwargs)
-        if LORA.part != self._part:
-            return y
-        return y + lora_delta(x, self._ab, y.dtype, LORA.scale)
-
-    def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "_orig"), name)
-
-
-def attach_shared(expert, shexp):
-    """Wrap a shared expert's w1/w3/w2 so their deltas ride the projection call."""
-    for site in ("w1", "w2", "w3"):
-        if site not in shexp:
-            continue
-        module = getattr(expert, site)
-        if type(module).__name__ == "LoopLinear":
-            module = module._orig
-        setattr(expert, site, LoopLinear(module, shexp[site], "core"))
+    has_lora = False
 
 
 LORA = State()
@@ -171,10 +143,25 @@ def configure(model):
     LORA.cd_ref = os.environ.get("DSV41_LOOP_CD_REF") or "prev"
     LORA.scale = spec.scale
     LORA.active = True
+    # A zeroed adapter (entry-only artifacts) must not pay for its deltas: drop
+    # every site whose A and B are both all-zero.
+    def live(sites):
+        return {
+            site: ab
+            for site, ab in sites.items()
+            if bool(mx.any(ab[0] != 0).item()) or bool(mx.any(ab[1] != 0).item())
+        }
+
+    attached = 0
     for layer, d in layers.items():
         block = model.layers[layer]
-        block.attn.__dict__["_loop_lora"] = d["attn"]
-        attach_shared(block.ffn.shared_experts, d["shexp"])
+        attn, shexp = live(d["attn"]), live(d["shexp"])
+        if attn:
+            block.attn.__dict__["_loop_lora"] = attn
+            attached += 1
+        if shexp:
+            block.ffn.shared_experts.__dict__["_loop_lora"] = shexp
+    LORA.has_lora = attached > 0
     return {"spec": spec, "entry": entry, "layers": layers}
 
 

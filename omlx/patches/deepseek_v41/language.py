@@ -560,6 +560,11 @@ class Expert(nn.Module):
             raise ValueError(
                 "Prequantized input requires matching quantized projections"
             )
+        loop_lora = (
+            self.__dict__.get("_loop_lora")
+            if indices is None and loop.LORA.part != "off"
+            else None
+        )
         projections = (self.w1, self.w3, self.w2)
         if (
             indices is not None
@@ -715,6 +720,13 @@ class Expert(nn.Module):
         else:
             gate = project(self.w1, x)
             up = project(self.w3, x)
+        if loop_lora is not None:
+            if "w1" in loop_lora:
+                gate = gate + loop.lora_delta(x, loop_lora["w1"], gate.dtype,
+                                              loop.LORA.scale)
+            if "w3" in loop_lora:
+                up = up + loop.lora_delta(x, loop_lora["w3"], up.dtype,
+                                          loop.LORA.scale)
         if (
             isinstance(self.w2, QuantizedProjection)
             and self.w2.quantize_input
@@ -730,7 +742,11 @@ class Expert(nn.Module):
                 if pair is not None
                 else quantize_swiglu_activation(gate, up, weights, dtype, self._limit)
             )
-            return self.w2.project_quantized(y, indices, sorted_indices, block_plan)
+            out = self.w2.project_quantized(y, indices, sorted_indices, block_plan)
+            if loop_lora is not None and "w2" in loop_lora:
+                out = out + loop.lora_delta(y, loop_lora["w2"], out.dtype,
+                                            loop.LORA.scale)
+            return out
         if (
             isinstance(self.w2, GGUFProjection)
             and gate.size
@@ -741,10 +757,12 @@ class Expert(nn.Module):
         ):
             # One pass for clamp, SwiGLU, route weight and the dtype cast; the
             # packed down projection consumes the activation in its own dtype.
-            return project(
-                self.w2,
-                swiglu_activation(gate, up, weights, dtype, self._limit),
-            )
+            y = swiglu_activation(gate, up, weights, dtype, self._limit)
+            out = project(self.w2, y)
+            if loop_lora is not None and "w2" in loop_lora:
+                out = out + loop.lora_delta(y, loop_lora["w2"], out.dtype,
+                                            loop.LORA.scale)
+            return out
         gate, up = gate.astype(mx.float32), up.astype(mx.float32)
         if self._limit:
             gate = mx.minimum(gate, self._limit)
@@ -752,7 +770,12 @@ class Expert(nn.Module):
         y = nn.silu(gate) * up
         if weights is not None:
             y *= weights[..., None, None]
-        return project(self.w2, y.astype(dtype))
+        y = y.astype(dtype)
+        out = project(self.w2, y)
+        if loop_lora is not None and "w2" in loop_lora:
+            out = out + loop.lora_delta(y, loop_lora["w2"], out.dtype,
+                                        loop.LORA.scale)
+        return out
 
 
 class Gate(nn.Module):
@@ -1035,7 +1058,6 @@ class Block(nn.Module):
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
-            and not loop.LORA.active
             and decode_fused.supported(self, self._config)
         ):
             return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
@@ -1536,27 +1558,52 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         return cache
 
     def _forward_looped(self, input_ids, cache, skip_logits):
-        """Looped forward for one request: prelude -> core x depth -> coda -> head.
+        """Looped forward: prelude -> core x depth -> coda -> head, one row at a time.
 
         Every feedback pass restarts from the prelude output and reads the previous
-        pass only through the WorkspaceEntry; each visit owns its cache state.
+        pass only through the WorkspaceEntry; each visit owns its cache state, so a
+        batch's rows keep their own windows instead of sharing one.
         """
-        if input_ids.shape[0] != 1:
-            raise ValueError("The looped prototype runs one request at a time")
-        c = self._config
         spec = self._loop["spec"]
-        entry = self._loop["entry"]
-        prelude, core, coda = spec.split()
         if len(cache) != len(self.pipeline_layers):
             raise ValueError("DeepSeek V4.1 cache layer count mismatch")
-        start = cache[0].size()
-        length = input_ids.shape[1]
-        h = self.embed(input_ids)
+        results, rows, pass_rows = [], [[] for _ in cache], [[] for _ in cache]
+        for row in range(input_ids.shape[0]):
+            rc = [item.extract(row) for item in cache]
+            rc1 = [
+                self._pass_cache(item).extract(row)
+                if spec.core_start <= i < spec.core_end
+                else rc[i]
+                for i, item in enumerate(cache)
+            ]
+            h, pre = self._loop_row(rc, rc1, input_ids[row : row + 1], spec,
+                                    self._loop["entry"])
+            results.append(self._stage_output(h, pre, skip_logits))
+            for i in range(len(cache)):
+                rows[i].append(rc[i])
+                pass_rows[i].append(rc1[i])
+        for i, item in enumerate(cache):
+            item.adopt_rows(rows[i])
+            item.advance(input_ids.shape[1])
+            if spec.core_start <= i < spec.core_end:
+                cache_i = self._pass_cache(item)
+                cache_i.adopt_rows(pass_rows[i])
+                cache_i.advance(input_ids.shape[1])
+        return mx.concatenate(results, axis=0)
+
+    def _loop_row(self, rc, rc1, ids, spec, entry):
+        """One request's prelude -> core x depth -> coda chain over its visit caches."""
+        c = self._config
+        prelude, core, coda = spec.split()
+        start = rc[0].size()
+        length = ids.shape[1]
+        off = mx.array([start + length], mx.int32)
+        h = self.embed(ids)
         hashes, history = None, None
         if self._hasher is not None:
-            hashes, history = self._hasher(input_ids, cache[0][6], None)
+            hashes, history = self._hasher(ids, rc[0][6], None)
             if history is not None:
-                cache[0][6] = mx.array(history, mx.int64)
+                rc[0][6] = mx.array(history, mx.int64)
         h = mx.repeat(h[..., None, :], c.hc_mult, -2)
         pre = mx.broadcast_to(
             (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
@@ -1568,38 +1615,35 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             layer = self.layers[i]
             if "engram" in layer:
                 h = layer.engram(h, hashes[:, :, engram_ids.index(i)], None)
-            h, pre = layer(h, pre, cache[i], shared, start, None)
-            cache[i][0] = mx.array([start + length], mx.int32)
+            h, pre = layer(h, pre, rc[i], shared, start, None)
+            mx.async_eval(h, pre)
+            rc[i][0] = off
         anchor = (h, pre)
         states = []
-        pass_caches = [self._pass_cache(item) for item in cache]
         for p in range(loop.LORA.depth):
             if p:
                 h = loop.entry_apply(anchor[0], h, loop.entry_for(spec, entry, p))
                 pre = anchor[1]
                 loop.LORA.part = "core"
-                use = pass_caches
+                use = rc1
             else:
                 loop.LORA.part = "off"
-                use = cache
+                use = rc
             for i in core:
                 h, pre = self.layers[i](h, pre, use[i], shared, start, None)
-                use[i][0] = mx.array([start + length], mx.int32)
+                mx.async_eval(h, pre)
+                use[i][0] = off
             states.append(h)
         if loop.LORA.cd_omega and len(states) > 1:
             ref = states[0] if loop.LORA.cd_ref == "first" else states[-2]
             h = loop.loop_cd(h, ref, loop.LORA.cd_omega)
         loop.LORA.part = "coda" if len(states) > 1 else "off"
         for i in coda:
-            h, pre = self.layers[i](h, pre, cache[i], shared, start, None)
-            cache[i][0] = mx.array([start + length], mx.int32)
+            h, pre = self.layers[i](h, pre, rc[i], shared, start, None)
+            mx.async_eval(h, pre)
+            rc[i][0] = off
         loop.LORA.part = "off"
-        logits = self._stage_output(h, pre, skip_logits)
-        for item in cache:
-            item.advance(1)
-        for item in pass_caches:
-            item.advance(1)
-        return logits
+        return h, pre
 
     def _forward(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
