@@ -1180,7 +1180,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             self._hasher = NgramHash(self._config, token_map)
 
     def make_cache(self):
-        return [
+        cache = [
             DeepseekV41Cache(
                 self._config.compress_ratios[i]
                 if i in self._config.kv_source_layers
@@ -1188,6 +1188,43 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
             for i in range(self.start_idx, self.start_idx + len(self.pipeline_layers))
         ]
+        # A looped model owns a second cache per core layer. Create it with the
+        # request so the engine can snapshot, restore and account for it.
+        if self._ensure_loop() is not None:
+            spec = self._loop["spec"]
+            for i in range(spec.core_start, spec.core_end):
+                if i < len(cache):
+                    self._pass_cache(cache[i])
+        return cache
+
+    def loop_caches(self, cache):
+        """(layer, feedback cache) for a request's loop visits, in core order."""
+        spec = self._loop["spec"] if self._loop is not None else None
+        if spec is None:
+            return []
+        return [
+            (i, self._pass_cache(cache[i]))
+            for i in range(spec.core_start, spec.core_end)
+            if i < len(cache)
+        ]
+
+    def loop_cache_states(self, cache):
+        """Slot arrays, meta state and padding per feedback cache, for snapshots."""
+        return [
+            (list(item.cache), item.meta_state, item.left_padding, item.lengths)
+            for _, item in self.loop_caches(cache)
+        ]
+
+    def loop_cache_load(self, cache, states):
+        """Restore feedback caches from loop_cache_states() payloads."""
+        for (i, _), (slots, meta, padding, lengths) in zip(
+            self.loop_caches(cache), states
+        ):
+            obj = DeepseekV41Cache()
+            obj.cache = list(slots)
+            obj.meta_state = meta
+            obj.left_padding, obj.lengths = padding, lengths
+            cache[i].__dict__["_loop_pass"] = obj
 
     def _stage(self):
         """(global layer id, block) for the layers this rank holds."""
