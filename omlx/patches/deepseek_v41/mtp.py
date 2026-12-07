@@ -198,7 +198,7 @@ class DSparkMixin:
         inputs, snapshots, before, verify_states = stash
         if inputs.shape[1] != num_drafts + 1:
             return False
-        items = list(cache) + self._loop_pass_caches(cache)
+        items = list(cache)
         if len(snapshots) != len(items):
             return False
         if any(item.size() != before + inputs.shape[1] for item in items):
@@ -267,8 +267,7 @@ class DSparkMixin:
                 raise ValueError("DSpark verification requires text decode rows")
             if rows == 1:
                 before = cache[0].size()
-                loop_caches = self._loop_pass_caches(cache)
-                items = list(cache) + loop_caches
+                items = list(cache)
                 snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in items]
                 verify_states = [{} for _ in items]
             else:
