@@ -136,6 +136,8 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
         return "k2"
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
         return "qwen"
+    if is_qwen4_exp_model_type(model_type):
+        return "qwen"
     return None
 
 
@@ -434,7 +436,7 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
-        dflash_enabled: Enable DFlash speculative decoding. Qwen3.5-family,
+        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.5-family,
             Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
             MTP verify path with greedy or sampled acceptance; Qwen3, Laguna,
@@ -448,7 +450,8 @@ class ModelSettings:
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
-        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
+        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
+            at most 4 for a causal DFlash2 checkpoint).
         dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and
@@ -1219,6 +1222,14 @@ class ModelSettingsManager:
                 model_id: ModelSettings.from_dict(settings.to_dict())
                 for model_id, settings in self._settings.items()
             }
+
+    def get_model_id_for_alias(self, alias: str) -> Optional[str]:
+        """Return the model ID whose ``model_alias`` is ``alias``, if any."""
+        with self._lock:
+            for model_id, settings in self._settings.items():
+                if settings.model_alias and settings.model_alias == alias:
+                    return model_id
+            return None
 
     # ==================== Profiles ====================
 

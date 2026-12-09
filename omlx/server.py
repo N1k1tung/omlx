@@ -110,6 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
+from .api.grammar import compile_qwen4_grammar
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -222,7 +223,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES
+from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -380,6 +381,22 @@ def mcp_tools_exposed() -> bool:
     return bool(getattr(gs.mcp, "expose_tools", True))
 
 
+def _accepts_requests_without_key() -> bool:
+    global_settings = _server_state.global_settings
+    configured_host = getattr(
+        getattr(global_settings, "server", None), "host", None
+    )
+    if not isinstance(configured_host, str):
+        configured_host = None
+    bind_host = getattr(_server_state, "bind_host", None)
+    active_host = bind_host if isinstance(bind_host, str) else configured_host
+    if not (active_host is None or is_loopback_bind(active_host)):
+        return False
+    return _server_state.api_key is None or (
+        global_settings is not None and global_settings.auth.skip_api_key_verification
+    )
+
+
 async def verify_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -389,43 +406,19 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    from .admin.auth import check_api_key, fingerprint_key, verify_any_api_key
-    from .utils.network import is_loopback_bind
-
-    global_settings = _server_state.global_settings
-    configured_host = getattr(
-        getattr(global_settings, "server", None), "host", None
-    )
-    if not isinstance(configured_host, str):
-        configured_host = None
-    bind_host = getattr(_server_state, "bind_host", None)
-    active_host = bind_host if isinstance(bind_host, str) else configured_host
-    loopback_only = active_host is None or is_loopback_bind(active_host)
-
-    # A missing key is accepted only when the configured bind is loopback-only.
+    if _accepts_requests_without_key():
+        return True
     if _server_state.api_key is None:
-        if loopback_only:
-            return True
         raise HTTPException(status_code=401, detail="API key required")
 
-    # Skip verification if enabled
-    if (
-        global_settings is not None
-        and global_settings.auth.skip_api_key_verification
-        and loopback_only
-    ):
-        return True
-
-    # Extract API key from Bearer token or x-api-key header
+    global_settings = _server_state.global_settings
     if credentials is not None:
         api_key_value = credentials.credentials
     else:
-        # Fallback: check x-api-key header (Anthropic SDK compatibility)
         api_key_value = request.headers.get("x-api-key")
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
-    # Check main key and sub keys
     sub_keys = (
         global_settings.auth.sub_keys
         if global_settings is not None
@@ -457,6 +450,15 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
+
+
+async def verify_mcp_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if _accepts_requests_without_key() and not is_local_origin(request):
+        raise HTTPException(status_code=401, detail="API key required")
+    return await verify_inference_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -824,7 +826,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -852,7 +854,15 @@ except ImportError:
     pass
 
 # Include admin routes
-from .admin.auth import _RedirectToLogin, require_admin, set_web_ui_enabled
+from .admin.auth import (
+    _RedirectToLogin,
+    check_api_key,
+    fingerprint_key,
+    is_local_origin,
+    require_admin,
+    set_web_ui_enabled,
+    verify_any_api_key,
+)
 from .admin.routes import (
     configured_api_key,
     configured_custom_theme,
@@ -2740,6 +2750,10 @@ def init_server(
 
     # Discover models (use pinned models from settings file)
     _server_state.engine_pool._settings_manager = _server_state.settings_manager
+    if global_settings:
+        _server_state.engine_pool.single_model_mode = (
+            global_settings.model.single_model_mode
+        )
     _server_state.engine_pool.discover_models(dir_list, pinned_models)
     _server_state.engine_pool.apply_settings_overrides(_server_state.settings_manager)
 
@@ -2801,10 +2815,9 @@ def init_server(
     )
 
     async def _refresh_models_after_download():
-        """Re-discover models when a HuggingFace download completes."""
         if _server_state.engine_pool and _server_state.settings_manager:
             pinned = _server_state.settings_manager.get_pinned_model_ids()
-            _server_state.engine_pool.discover_models(dir_list, pinned)
+            _server_state.engine_pool.discover_models(pinned_models=pinned)
             _server_state.engine_pool.apply_settings_overrides(
                 _server_state.settings_manager
             )
@@ -4149,7 +4162,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None:
+    if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
             "model_id": model_id,
@@ -4889,13 +4902,6 @@ async def create_completion(
                 total_cached_tokens += output.cached_tokens
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = total_completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Completion: model={resolved_model}, "
-                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
-            )
-
             ttft = (
                 (first_token_at - start_time)
                 if first_token_at is not None
@@ -4903,6 +4909,14 @@ async def create_completion(
             )
             prefill_duration = ttft if ttft is not None else 0.0
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                total_completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Completion: model={resolved_model}, "
+                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
@@ -5480,8 +5494,21 @@ async def create_chat_completion(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
             is_diffusion = getattr(engine, "is_diffusion_model", False)
+            first_token_at = getattr(output, "first_token_at", None)
+            ttft = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else None
+            )
+            metric_prefill = ttft if ttft is not None else 0.0
+            gen_duration = (
+                elapsed - metric_prefill if metric_prefill > 0 else elapsed
+            )
+            speed_duration = elapsed if is_diffusion else gen_duration
+            tokens_per_sec = (
+                output.completion_tokens / speed_duration if speed_duration > 0 else 0
+            )
             speed_text = _format_generation_speed_for_log(
                 output,
                 tokens_per_sec,
@@ -5493,16 +5520,6 @@ async def create_chat_completion(
                 f"({speed_text}), prompt: {output.prompt_tokens}, "
                 f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
                 f"request_max_tokens={request.max_tokens}"
-            )
-            first_token_at = getattr(output, "first_token_at", None)
-            ttft = (
-                (first_token_at - start_time)
-                if first_token_at is not None
-                else None
-            )
-            metric_prefill = ttft if ttft is not None else 0.0
-            gen_duration = (
-                elapsed - metric_prefill if metric_prefill > 0 else elapsed
             )
             metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
                 output,
@@ -5939,6 +5956,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
+    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+        return "qwen4"
     return reasoning_parser
 
 
@@ -5957,6 +5976,18 @@ def _compile_with_structural_tag(
     import xgrammar as xgr
 
     ct_kwargs = chat_template_kwargs or {}
+    if reasoning_parser == "qwen4":
+        template_kwargs = dict(ct_kwargs)
+        _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
+        return compile_qwen4_grammar(
+            compiler,
+            fmt,
+            thinking=(
+                template_kwargs.get("enable_thinking") is not False
+                and template_kwargs.get("reasoning_effort") != "off"
+            ),
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
@@ -7069,7 +7100,8 @@ async def stream_chat_completion(
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
-            has_tool_calls=bool(last_output and last_output.tool_calls),
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:
@@ -7692,7 +7724,8 @@ async def stream_anthropic_messages(
     # Flush remaining buffered content from thinking parser
     thinking_delta, content_delta = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
-        has_tool_calls=bool(last_output and last_output.tool_calls),
+        has_tool_calls=bool(last_output and last_output.tool_calls)
+        or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
     if thinking_delta:
         if thinking_filter:
@@ -7932,7 +7965,7 @@ async def stream_anthropic_messages(
             request_duration=total_duration,
         )
         tokens_per_sec = (
-            last_output.completion_tokens / total_duration if total_duration > 0 else 0
+            last_output.completion_tokens / gen_duration if gen_duration > 0 else 0
         )
         logger.info(
             f"Anthropic message: model={serving_model}, "
@@ -8332,13 +8365,6 @@ async def create_anthropic_message(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Anthropic message: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
             first_token_at = getattr(output, "first_token_at", None)
             prefill_duration = (
                 (first_token_at - start_time)
@@ -8346,6 +8372,14 @@ async def create_anthropic_message(
                 else 0.0
             )
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                output.completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Anthropic message: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -9164,13 +9198,6 @@ async def create_response(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Responses API: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
             first_token_at = getattr(output, "first_token_at", None)
             prefill_duration = (
                 (first_token_at - start_time)
@@ -9178,6 +9205,14 @@ async def create_response(
                 else 0.0
             )
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                output.completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Responses API: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -9629,8 +9664,16 @@ async def stream_responses_api(
     try:
         async for output in engine_stream:
             stream_state.prefilling = False
-            if first_token_time is None and output.new_text:
-                first_token_time = time.perf_counter()
+            if first_token_time is None:
+                produced_at = getattr(output, "first_token_at", None)
+                if produced_at is None:
+                    produced_at = getattr(output, "generated_at", None)
+                if produced_at is not None:
+                    first_token_time = float(produced_at)
+                elif (
+                    output.new_text or output.tool_calls or output.completion_tokens > 0
+                ):
+                    first_token_time = time.perf_counter()
             last_output = output
             if output.new_text:
                 accumulated_text += output.new_text
@@ -9704,7 +9747,8 @@ async def stream_responses_api(
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
-            has_tool_calls=bool(last_output and last_output.tool_calls),
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:
@@ -10089,7 +10133,7 @@ async def stream_responses_api(
             request_duration=total_duration,
         )
         tokens_per_sec = (
-            last_output.completion_tokens / total_duration if total_duration > 0 else 0
+            last_output.completion_tokens / gen_duration if gen_duration > 0 else 0
         )
         logger.info(
             f"Responses API: model={serving_model}, "
