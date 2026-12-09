@@ -638,6 +638,21 @@ _GATE = r"""
     }
 """
 
+_ROUTE = r"""
+    threadgroup int chosen[TOPK];
+    const uint tid = thread_index_in_threadgroup, b = threadgroup_position_in_grid.y;
+    const device float* sc = scores + b * NE;
+    topk_select<NE, TOPK>(sc, bias, chosen, tid);
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int j = 0; j < TOPK; ++j) wsum += sc[chosen[j]];
+        for (int j = 0; j < TOPK; ++j) {
+            out_idx[b * TOPK + j] = uint(chosen[j]);
+            out_w[b * TOPK + j] = sc[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
+        }
+    }
+"""
+
 # M2: up projections of the K routed experts (MXFP4) + shared expert (MXFP8), SwiGLU,
 # routing weight, bf16, and act_quant over each 32-row block (= one threadgroup).
 _UP = r"""
@@ -1140,7 +1155,7 @@ def _gate_kernel():
                                 output_names=["scores", "xq"], source=_GATE, header=_HEADER)
 
 
-def _gate(moe, x, config, xq_dtype=mx.float32):
+def _gate(moe, x, config, *, quantize_input, xq_dtype=mx.float32):
     """Gate scores [NB * n_experts] and act_quant(x) [NB * dim] of x: [NB, dim] bf16."""
     nb, dim, ne = x.shape[0], config.dim, config.n_routed_experts
     tpg = 256
@@ -1150,9 +1165,27 @@ def _gate(moe, x, config, xq_dtype=mx.float32):
     return _gate_kernel()(
         inputs=[x, moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),))],
         template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
-                  ("NB", nb), ("QUANTIZE_INPUT", getattr(moe.experts.w1, "mode", None) != "gguf")],
+                  ("NB", nb), ("QUANTIZE_INPUT", quantize_input)],
         grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1),
         output_shapes=[(nb * ne,), (nb * dim,)], output_dtypes=[mx.float32, xq_dtype])
+
+
+@cache
+def _route_kernel():
+    return mx.fast.metal_kernel(name="v41_decode_moe_route", input_names=["scores", "bias", "route_scale"],
+                                output_names=["out_idx", "out_w"], source=_ROUTE, header=_HEADER)
+
+
+def route(moe, x, config):
+    """Routes of x [NB, dim] bf16 with the fused kernels' scores and top-k: expert indices
+    [NB, TOPK] uint32 and routing weights [NB, TOPK] fp32, as _UP derives them."""
+    nb, ne, topk = x.shape[0], config.n_routed_experts, config.n_activated_experts
+    scores, _ = _gate(moe, x, config, quantize_input=False)
+    return _route_kernel()(
+        inputs=[scores, moe.gate.bias, _const((config.route_scale,))],
+        template=[("NE", ne), ("TOPK", topk)],
+        grid=(32, nb, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(nb, topk), (nb, topk)], output_dtypes=[mx.uint32, mx.float32])
 
 
 @cache
@@ -1250,7 +1283,10 @@ def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
     )
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
-    scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16 if use_nax or gguf_nax else mx.float32)
+    scores, xq = _gate(
+        moe, x, config, quantize_input=formats[0][0] != "gguf",
+        xq_dtype=mx.bfloat16 if use_nax or gguf_nax else mx.float32,
+    )
     routing = [scores, moe.gate.bias, _const((config.route_scale,))]
     lim = _const((config.swiglu_limit,))
     if use_nax:
@@ -1364,7 +1400,7 @@ def fused_decode_moe(moe, x, config):
     formats = _formats(moe)
     up_k, down_k = _kernels(formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
-    scores, xq = _gate(moe, x.reshape(1, -1), config)
+    scores, xq = _gate(moe, x.reshape(1, -1), config, quantize_input=formats[0][0] != "gguf")
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     hq, idx, w, *hb = up_k(

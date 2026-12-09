@@ -44,6 +44,7 @@ from ..deepseek_v41.head import project_logits
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
 from ..m5_gather_qmm_nax import sorted_gather_qmm_situ
+from ...oqh.trellis import TrellisExperts
 from ..mimo_v2.decode_fast import combine_rms
 from ..mlx_lm_mtp.cache_rollback import stage_functional_rotating_update
 from ..moe_routes import sort_routes
@@ -287,7 +288,13 @@ class LatentMoE(nn.Module):
 
     def __call__(self, x):
         routed = None
-        if x.size // x.shape[-1] <= _DECODE_ROWS:
+        if isinstance(self.switch_mlp, TrellisExperts):
+            ids, weights = self.gate(x, self.e_score_correction_bias)
+            latent = _linear(self.fc1_latent_proj, x)
+            routed = self.latent_norm(
+                self.switch_mlp(latent, ids, scores=weights, weighted_sum=True)
+            )
+        elif x.size // x.shape[-1] <= _DECODE_ROWS:
             routed = self._routed_rows(x)
         if routed is None:
             ids, weights = self.gate(x, self.e_score_correction_bias)
