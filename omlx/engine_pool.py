@@ -84,6 +84,7 @@ from .model_settings import (
     ModelSettings,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
     is_qwen4_exp_model_type,
@@ -781,18 +782,24 @@ class EnginePool:
             )
         except OSError:
             weights = 0
-        if getattr(runtime_settings, "dflash_draft_quant_enabled", False):
+        try:
+            config = json.loads((path / "config.json").read_text())
+        except (OSError, ValueError):
+            config = {}
+        quantizes = runtime_settings is not None and dflash_draft_quant_on(
+            runtime_settings
+        )
+        if quantizes and not config.get("quantization"):
             bits = int(getattr(runtime_settings, "dflash_draft_quant_weight_bits", 0) or 4)
             # bf16 checkpoints shrink by bits/16 plus scales; the selector
             # codebooks stay unquantized, so keep a third as headroom.
             weights = int(weights * max(bits / 16 + 0.05, 0.34))
         rows = int(getattr(self._scheduler_config, "max_num_seqs", 8) or 8)
         try:
-            config = json.loads((path / "config.json").read_text())
             row_bytes = context_bytes_per_row(
                 config, getattr(runtime_settings, "dflash_draft_window_size", None)
             )
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             row_bytes = 48 * 1024 * 1024
         return weights + rows * row_bytes
 
@@ -1493,11 +1500,8 @@ class EnginePool:
         add("dflash_enabled", dflash_active)
         if dflash_active:
             add("dflash_draft_model", dflash_draft)
-            add(
-                "dflash_draft_quant_enabled",
-                bool(data.get("dflash_draft_quant_enabled", False)),
-            )
-            if data.get("dflash_draft_quant_enabled", False):
+            add("dflash_draft_quant_enabled", dflash_draft_quant_on(data))
+            if dflash_draft_quant_on(data):
                 add(
                     "dflash_draft_quant_weight_bits",
                     data.get("dflash_draft_quant_weight_bits", 4),
@@ -2313,7 +2317,7 @@ class EnginePool:
                 entry.model_path,
                 target.draft_path,
                 context,
-                settings.splash_kv_format,
+                target.kv_format_for(settings.splash_kv_format),
                 target.binary.version,
             )
 
@@ -2508,11 +2512,12 @@ class EnginePool:
         if requested_context:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
+        kv_format = target.kv_format_for(integrations.splash_kv_format)
         if requested_context and budget < splash_memory_estimate(
             entry.model_path,
             target.draft_path,
             requested_context,
-            integrations.splash_kv_format,
+            kv_format,
             target.binary.version,
         ):
             # The budget cannot hold the explicit limit (the room under the
@@ -2541,11 +2546,15 @@ class EnginePool:
             model_id=entry.model_id,
             target=target,
             hub_dir=settings.base_path / "splash" / "hub",
-            log_dir=settings.logging.get_log_dir(settings.base_path) / "splash",
+            log_dir=(
+                settings.logging.get_log_dir(settings.base_path) / "splash"
+                if settings.logging.save_to_disk
+                else None
+            ),
             options=SplashOptions(
                 max_context=requested_context,
                 max_memory_bytes=budget,
-                kv_format=integrations.splash_kv_format,
+                kv_format=kv_format,
                 activations=integrations.splash_activations,
                 ane_prefill=integrations.splash_ane_prefill,
                 cache_disk_bytes=cache_disk_bytes,
@@ -4720,9 +4729,7 @@ class EnginePool:
                         engine.prepare_dflash_target(),
                         tokenizer=engine.tokenizer,
                         block_size=getattr(model_settings, "dflash_block_size", None),
-                        quant_enabled=bool(
-                            getattr(model_settings, "dflash_draft_quant_enabled", False)
-                        ),
+                        quant_enabled=dflash_draft_quant_on(model_settings),
                         quant_bits=int(
                             getattr(model_settings, "dflash_draft_quant_weight_bits", 0)
                             or 4

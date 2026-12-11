@@ -69,6 +69,7 @@ TRELLIS_TYPES = frozenset(
         "hy_v4_vl",
         "hy_v4_flash",
         "ernie5_5_moe",
+        "inkling2_loop",
     }
 )
 
@@ -117,6 +118,14 @@ def checkpoint_version(model_path) -> int | None:
         return None
     block = config[CONFIG_KEY]
     return int(block.get("version", 0)) if isinstance(block, dict) else 0
+
+
+def is_unfinished_build(output) -> bool:
+    """Whether output holds an oQ build that stopped before writing its config."""
+    output = Path(output)
+    return not (output / "config.json").exists() and any(
+        output.glob("model-*-of-PLACEHOLDER.safetensors")
+    )
 
 
 def is_oqh_checkpoint(model_path) -> bool:

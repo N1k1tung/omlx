@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -872,6 +873,8 @@ class GlobalSettingsRequest(BaseModel):
 
     # Usage history settings
     usage_history: bool | None = None
+
+    save_logs_to_disk: bool | None = None
 
     # HuggingFace settings
     hf_endpoint: str | None = None
@@ -5266,6 +5269,9 @@ def _global_settings_response(global_settings):
         "usage": {
             "usage_history": global_settings.usage.usage_history,
         },
+        "logging": {
+            "save_to_disk": global_settings.logging.save_to_disk,
+        },
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
@@ -6057,6 +6063,9 @@ async def update_global_settings(
             # Disabling flushes to SQLite; keep that off the event loop.
             await asyncio.to_thread(history.set_enabled, request.usage_history)
         runtime_applied.append("usage_history")
+
+    if request.save_logs_to_disk is not None:
+        global_settings.logging.save_to_disk = request.save_logs_to_disk
 
     # Apply HuggingFace settings (Live - immediately applied via env var)
     if request.hf_endpoint is not None:
@@ -6977,6 +6986,7 @@ async def get_logs(
 # =============================================================================
 
 
+@functools.cache
 def _get_engine_info() -> dict:
     """Get commit SHA and GitHub URL for engine packages.
 
@@ -7799,7 +7809,7 @@ def _build_active_models_data() -> dict:
         if callable(get_live_requests):
             try:
                 live = get_live_requests()
-                prefilling.extend(live["prefilling"])
+                prefilling = live["prefilling"]
                 generating.extend(live["generating"])
                 active_requests += len(live["prefilling"]) + len(live["generating"])
             except Exception:  # noqa: BLE001

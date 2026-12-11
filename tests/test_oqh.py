@@ -2,6 +2,7 @@ import gc
 import hashlib
 import json
 import shutil
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -461,6 +462,9 @@ def test_oqh_refuses_unsupported_models_and_levels(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
     with pytest.raises(ValueError, match="below oQ4"):
         oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 4, hadamard=True)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    with pytest.raises(ValueError, match="below oQ8"):
+        oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 8, hadamard=True)
     v2 = {"model_type": "llama", fmt.CONFIG_KEY: {"version": fmt.TRELLIS_VERSION}}
     with pytest.raises(ValueError, match="'llama'"):
         require_native(v2)
@@ -1610,6 +1614,37 @@ def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
         tensor_slice(f"{down}.oqh_signs", signs, 0, 2, TensorSplit((1, 1), (15, 1)))
 
 
+def test_affine_blocks_buy_whole_blocks_mixers_first():
+    attn = {
+        f"model.layers.{i}.self_attn.{p}_proj": (256, 256)
+        for i in (0, 1)
+        for p in ("q", "k", "v", "o")
+    }
+    mlp = {
+        f"model.layers.{i}.mlp.{p}_proj": shape
+        for i in (0, 1)
+        for p, shape in (("gate", (512, 256)), ("up", (512, 256)), ("down", (256, 512)))
+    }
+    shapes = {**attn, **mlp}
+    tensors = {p: {"kind": "trellis", "code": "t6"} for p in shapes}
+    tensors["model.layers.1.self_attn.k_proj"]["code"] = "t5"
+    affine = dict.fromkeys(shapes, {"bits": 8, "group_size": 64, "mode": "affine"})
+
+    def cost(paths):
+        return sum(
+            targets._affine_bytes(shapes[p], affine[p])
+            - targets.trellis_bytes(shapes[p], "t6", True)
+            for p in paths
+        )
+
+    layer0_attn = [p for p in attn if ".layers.0." in p]
+    layer1_mlp = [p for p in mlp if ".layers.1." in p]
+    left = cost(layer0_attn) + cost(layer1_mlp) * 3 // 2
+    plan = {"tensors": tensors, "groups": {"attn": {"budget": left, "bytes": 0}}}
+    moved = targets.affine_blocks(plan, shapes, {"0": 0.1, "1": 0.2}, affine)
+    assert sorted(moved) == sorted(layer0_attn + layer1_mlp)
+
+
 def test_trellis_plan_keeps_each_group_within_its_planned_bytes():
     layer = "model.layers.0"
     shapes = {
@@ -1904,6 +1939,88 @@ def test_oqh_build_serves_each_family(
     assert layer._verify_tail_graph is not None
     text = models["v2"].language_model.model
     assert text._verify_stack.graphs
+
+
+class _Interrupted(Exception):
+    pass
+
+
+def _shard_tensors(out):
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    loaded = {f: mx.load(str(out / f)) for f in set(index["weight_map"].values())}
+    return {k: loaded[f][k] for k, f in index["weight_map"].items()}
+
+
+def test_oqh_build_resumes_from_its_finished_shards(tmp_path, monkeypatch):
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
+    source, tokens = _FAMILIES["qwen4_exp"]["build"](tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "_MAX_SHARD_BYTES", 1)
+    monkeypatch.setattr(writer, "_MIN_TILES", 1)
+
+    def build(out):
+        oq.quantize_oq_streaming(
+            str(source),
+            str(out),
+            3,
+            hadamard=True,
+            stream_calibration=False,
+            imatrix_num_samples=int(tokens.shape[0]),
+            imatrix_seq_length=int(tokens.shape[1]),
+            sensitivity_map_override={0: 1, 1: 1},
+        )
+
+    build(tmp_path / "full")
+    flush = writer.OqhWriter._flush_oqh
+
+    def flush_once(self):
+        flush(self)
+        raise _Interrupted
+
+    out = tmp_path / "resumed"
+    monkeypatch.setattr(writer.OqhWriter, "_flush_oqh", flush_once)
+    with pytest.raises(_Interrupted):
+        build(out)
+    kept = {
+        k.rsplit(".", 1)[0]
+        for f in out.glob("model-*-of-PLACEHOLDER.safetensors")
+        for k in mx.load(str(f))
+        if k.endswith(".tq_words")
+    }
+    assert kept
+    monkeypatch.setattr(writer.OqhWriter, "_flush_oqh", flush)
+    start = writer.OqhWriter._start
+    encoded = []
+
+    def record(self, path, *args, **kw):
+        encoded.append(path)
+        return start(self, path, *args, **kw)
+
+    monkeypatch.setattr(writer.OqhWriter, "_start", record)
+    build(out)
+    assert encoded and not kept & set(encoded)
+    full, resumed = _shard_tensors(tmp_path / "full"), _shard_tensors(out)
+    assert full.keys() == resumed.keys()
+    assert all(mx.array_equal(full[k], resumed[k]).item() for k in full)
+    configs = [
+        json.loads((d / "config.json").read_text()) for d in (tmp_path / "full", out)
+    ]
+    assert configs[0][fmt.CONFIG_KEY] == configs[1][fmt.CONFIG_KEY]
+    with pytest.raises(ValueError, match="already exists"):
+        build(out)
+
+
+def test_oqh_resume_stops_on_a_unit_the_plan_dropped(tmp_path):
+    unit = "model.layers.0.self_attn.q_proj"
+    mx.save_safetensors(
+        str(tmp_path / "model-00002-of-PLACEHOLDER.safetensors"),
+        {f"{unit}.{part}": mx.zeros((8,)) for part in writer._PARTS},
+    )
+    refine = SimpleNamespace(output=tmp_path, weight_map={})
+    with pytest.raises(RuntimeError, match=f"holds {unit}, which the plan no longer"):
+        writer.OqhWriter(refine, {"tensors": {}}, {}, None, 1, None, resume=True)
 
 
 def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):

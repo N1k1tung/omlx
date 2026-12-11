@@ -190,6 +190,7 @@
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
+                logging: { save_to_disk: true },
                 huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '', token_set: false },
                 network: { http_proxy: '', https_proxy: '', no_proxy: '', ca_bundle: '' },
                 auth: { api_key_set: false, api_key: '', skip_api_key_verification: false, allow_unauthenticated_inference: false, sub_keys: [] },
@@ -1291,7 +1292,8 @@
                     this.globalResetSnapshot = previous;
                     const s = this.globalSettings;
                     for (const section of ['server', 'model', 'memory', 'scheduler', 'cache',
-                        'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout']) {
+                        'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout',
+                        'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
@@ -1351,6 +1353,7 @@
                             sampling: { ...this.globalSettings.sampling, ...data.sampling },
                             mcp: { ...this.globalSettings.mcp, ...data.mcp },
                             usage: { ...this.globalSettings.usage, ...data.usage },
+                            logging: { ...this.globalSettings.logging, ...data.logging },
                             huggingface: { ...this.globalSettings.huggingface, ...data.huggingface },
                             network: { ...this.globalSettings.network, ...data.network },
                             auth: { ...this.globalSettings.auth, ...data.auth, api_key: '' },
@@ -1554,6 +1557,7 @@
                             mcp_config: this.globalSettings.mcp.config_path,
                             mcp_expose_tools: this.globalSettings.mcp.expose_tools,
                             usage_history: this.globalSettings.usage.usage_history,
+                            save_logs_to_disk: this.globalSettings.logging.save_to_disk,
                             hf_cache_enabled: this.globalSettings.huggingface.hf_cache_enabled,
                             network_http_proxy: this.globalSettings.network.http_proxy,
                             network_https_proxy: this.globalSettings.network.https_proxy,
@@ -2386,7 +2390,7 @@
                     specprefill_threshold: s.specprefill_threshold || null,
                     dflash_enabled: s.dflash_enabled || false,
                     dflash_draft_model: s.dflash_draft_model || '',
-                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled || false,
+                    dflash_draft_quant_enabled: s.dflash_draft_quant_enabled !== false,
                     dflash_draft_quant_weight_bits: s.dflash_draft_quant_weight_bits || 4,
                     dflash_draft_quant_group_size: s.dflash_draft_quant_group_size || 64,
                     dflash_draft_window_size: s.dflash_draft_window_size ?? null,
@@ -3752,7 +3756,7 @@
                         : null,
                     dflash_enabled: ms.dflash_enabled,
                     dflash_draft_model: ms.dflash_draft_model || null,
-                    dflash_draft_quant_enabled: ms.dflash_enabled && !!ms.dflash_draft_quant_enabled,
+                    dflash_draft_quant_enabled: ms.dflash_enabled ? !!ms.dflash_draft_quant_enabled : null,
                     dflash_draft_quant_weight_bits: ms.dflash_enabled && ms.dflash_draft_quant_enabled
                         ? parseInt(ms.dflash_draft_quant_weight_bits)
                         : null,
@@ -3841,7 +3845,7 @@
                         external_engine: null,
                         dflash_enabled: false,
                         dflash_draft_model: null,
-                        dflash_draft_quant_enabled: false,
+                        dflash_draft_quant_enabled: null,
                         dflash_draft_quant_weight_bits: null,
                         dflash_draft_quant_group_size: null,
                         dflash_draft_window_size: null,
@@ -4155,9 +4159,9 @@
                         this.modelSettings.specprefill_threshold = null;
                         this.modelSettings.dflash_enabled = false;
                         this.modelSettings.dflash_draft_model = null;
-                        this.modelSettings.dflash_draft_quant_enabled = false;
-                        this.modelSettings.dflash_draft_quant_weight_bits = null;
-                        this.modelSettings.dflash_draft_quant_group_size = null;
+                        this.modelSettings.dflash_draft_quant_enabled = true;
+                        this.modelSettings.dflash_draft_quant_weight_bits = 4;
+                        this.modelSettings.dflash_draft_quant_group_size = 64;
                         this.modelSettings.dflash_draft_window_size = null;
                         this.modelSettings.dflash_block_size = null;
                         this.modelSettings.dflash_verify_mode = 'adaptive';
@@ -4971,7 +4975,7 @@
                 const selected = engines.find(e => e.id === this.effectiveExternalEngine());
                 if (selected) return selected.compatible ? '' : selected.reason;
                 if (engines.some(e => e.compatible)) return '';
-                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join(' ');
+                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join('\n');
             },
 
             externalEngineNote() {

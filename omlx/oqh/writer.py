@@ -11,6 +11,7 @@ get the usual oQe code refinement.
 from __future__ import annotations
 
 import functools
+import json
 import math
 
 import mlx.core as mx
@@ -20,7 +21,22 @@ from .. import oq
 from . import quantize, targets
 
 _MIN_TILES = 16384
+_HELPER_MIN_TILES = 65536
 _RANGE_FLOAT32_BYTES = 8 << 30
+_PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+
+
+def _complete_header(path) -> dict | None:
+    with open(path, "rb") as f:
+        size = int.from_bytes(f.read(8), "little")
+        try:
+            header = json.loads(f.read(size))
+        except ValueError:
+            return None
+    ends = [v["data_offsets"][1] for k, v in header.items() if k != "__metadata__"]
+    if 8 + size + max(ends, default=0) != path.stat().st_size:
+        return None
+    return header
 
 
 def _float_weight(module) -> mx.array:
@@ -53,6 +69,7 @@ class OqhWriter:
         shard_index,
         progress,
         search=None,
+        resume=False,
     ):
         self.refine = refine
         self.scheme = scheme
@@ -65,9 +82,70 @@ class OqhWriter:
         self.entries: dict[str, dict] = {}
         self.done: set[str] = set()
         self.engine = quantize.Engine(search)
+        self._min_tiles = _MIN_TILES if search is None else _HELPER_MIN_TILES
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
+        if resume:
+            self._reuse_finished()
+
+    def _units(self) -> dict[str, list[str]]:
+        units: dict[str, list[str]] = {}
+        for key in self.specs:
+            routed = targets.expert_projection(key)
+            base, proj = key.rsplit(".", 1)
+            if routed is not None:
+                fused = "down_proj" if routed[1] == "down" else "gate_up_proj"
+                path = f"{routed[0]}.{fused}"
+            elif base.endswith(".shared_expert") and proj != "down_proj":
+                path = f"{base}.gate_up_proj"
+            else:
+                path = key
+            units.setdefault(path, []).append(key)
+        return units
+
+    def _reuse_finished(self) -> None:
+        units = self._units()
+        first = self.shard_index
+        for shard in sorted(self.output.glob("model-*-of-PLACEHOLDER.safetensors")):
+            index = int(shard.name.split("-")[1])
+            if index <= first:
+                continue
+            header = _complete_header(shard) or {}
+            dropped = sorted(
+                k.removesuffix(".tq_words")
+                for k in header
+                if k.endswith(".tq_words") and k.removesuffix(".tq_words") not in units
+            )
+            if dropped:
+                raise RuntimeError(
+                    f"oQh resume: {shard.name} holds {dropped[0]}, which the plan "
+                    f"no longer encodes; remove {self.output} and build again"
+                )
+            finished = [
+                (path, members)
+                for path, members in units.items()
+                if all(f"{path}.{part}" in header for part in _PARTS)
+            ]
+            if not finished:
+                shard.unlink()
+                continue
+            self.shard_index = max(self.shard_index, index)
+            for path, members in finished:
+                code = self.specs[members[0]]["code"]
+                words = header[f"{path}.tq_words"]["shape"]
+                signs = header[f"{path}.tq_isign"]["shape"]
+                sets = words[0] if len(signs) == 3 else 1
+                if words[-1] != targets._TRELLIS_RATE[code] * math.prod(signs) // sets:
+                    raise RuntimeError(
+                        f"oQh resume: {path} in {shard.name} is not {code}; "
+                        f"the plan changed, remove {self.output} and build again"
+                    )
+                for part in _PARTS:
+                    self.weight_map[f"{path}.{part}"] = shard.name
+                self.entries[path] = {"code": code}
+                self.done.update(members)
+        self.total_tiles -= sum(math.prod(self.shapes[k]) // 256 for k in self.done)
 
     def _emit(self, path, code, experts, shared_isign, total, first, tensors):
         parts = self._parts.setdefault(path, {})
@@ -151,6 +229,18 @@ class OqhWriter:
 
             n, k = self.shapes[gate][-2:]
             jobs.append((f"{base}.gate_up_proj", gate, weights, True, 2 * n, k))
+        if "gate_up" in by:
+            gate_up, gum = by["gate_up"]
+            base = targets.expert_projection(gate_up)[0]
+
+            def weights(a, b, gum=gum):
+                w = oq._float_experts(gum, a, b)
+                if self.scheme.interleaved_gate_up:
+                    w = mx.concatenate([w[:, 0::2], w[:, 1::2]], 1)
+                return w
+
+            n, k = self.shapes[gate_up][-2:]
+            jobs.append((f"{base}.gate_up_proj", gate_up, weights, True, n, k))
         if "down" in by:
             down, dm = by["down"]
             base = targets.expert_projection(down)[0]
@@ -177,7 +267,7 @@ class OqhWriter:
                     shared_isign=shared_isign,
                     span=(a, n_exp),
                 )
-                self._step_while(_MIN_TILES)
+                self._step_while(self._min_tiles)
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
@@ -193,6 +283,10 @@ class OqhWriter:
                 (name, module)
             )
         for owner, items in owners.items():
+            items = [(n, m) for n, m in items if n not in self.done]
+            if not items:
+                collector.switch_rows.pop(owner, None)
+                continue
             if owner in collector.grams:
                 self._dense(collector.grams[owner], items)
             elif owner in collector.switch_rows:
@@ -201,7 +295,7 @@ class OqhWriter:
             mx.clear_cache()
         stats["oqh_tensors"] = len(self.done)
         oq._refine_captured(collector, rest, self, stats)
-        self._step_while(_MIN_TILES)
+        self._step_while(self._min_tiles)
         mx.clear_cache()
 
     def spec(self, base: str):
