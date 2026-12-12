@@ -5,6 +5,7 @@ import struct
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
@@ -25,6 +26,7 @@ from omlx.patches.deepseek_v41.gguf_quant import (
     dequantize,
     row_bytes,
 )
+from omlx.patches.deepseek_v41.head import project_logits
 
 # Recorded independently with llama.cpp gguf-py CPU dequantize + NumPy dot.
 # Each seed exercises every block's grid/sign/scale bytes, two expert choices,
@@ -181,6 +183,8 @@ def test_load_without_final_shard_retains_original_engram(
     inverse_layer = {v: k for k, v in _LAYER.items()}
     wo_a_name = "language_model.layers.0.attn.wo_a.weight"
     wo_a_shape = reference.language_model.layers[0].attn.wo_a.weight.shape
+    head_name = "language_model.head.weight"
+    head_shape = reference.language_model.head.weight.shape
     tensors, expected_packed = [], {}
     for name, value in tree_flatten(reference.parameters()):
         if (
@@ -206,6 +210,10 @@ def test_load_without_final_shard_retains_original_engram(
             qtype = 8
             wo_a_raw, _ = packed(qtype, value.shape, len(tensors))
             raw = wo_a_raw
+        elif name == head_name:
+            qtype = 14
+            head_raw, _ = packed(qtype, value.shape, len(tensors))
+            raw = head_raw
         tensors.append((ggname, value.shape, qtype, raw.tobytes()))
     count = len(tensors) + 1
     part(folder, 0, 3, count, [], reference.config)
@@ -222,9 +230,9 @@ def test_load_without_final_shard_retains_original_engram(
     )
     table_bytes = reference.language_model.layers[0].engram.embed.weight.nbytes
     expected_bytes = sum(len(t[3]) for t in tensors) + extra_bytes + table_bytes
-    expected_bytes += 2 * np.prod(wo_a_shape)
+    expected_bytes += 2 * (np.prod(wo_a_shape) + np.prod(head_shape))
     if not is_nax_available():
-        expected_bytes -= wo_a_raw.nbytes
+        expected_bytes -= wo_a_raw.nbytes + head_raw.nbytes
     assert estimate.resident_bytes == int(expected_bytes * 1.05)
     assert estimate.engram_bytes == table_bytes
     assert estimate_model_size(dest) == estimate.resident_bytes
@@ -246,6 +254,13 @@ def test_load_without_final_shard_retains_original_engram(
         expected_wo_a = dequantize(mx.array(wo_a_raw), 8, wo_a_shape)
         dense_wo_a = getattr(wo_a, "_dense", wo_a.weight)
         assert mx.array_equal(dense_wo_a.view(mx.uint16), expected_wo_a.view(mx.uint16)).item()
+        head = model.language_model.head
+        expected_head = dequantize(mx.array(head_raw), 14, head_shape)
+        np.testing.assert_array_equal(
+            head.weight.view(mx.uint16), expected_head.view(mx.uint16)
+        )
+        if is_nax_available():
+            np.testing.assert_array_equal(head._packed_q6, head_raw)
         table = model.language_model.layers[0].engram.embed
         ids = mx.array([0, 3, 71])
         np.testing.assert_array_equal(
@@ -1077,6 +1092,21 @@ def test_gguf_dense_copy_stays_out_of_parameters_and_matches_packed():
         assert dual_weight(name)
     assert not dual_weight("language_model.layers.0.ffn.experts.w1.weight")
     assert not dual_weight("language_model.layers.0.attn.wo_a.weight")
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+def test_gguf_q6_head_matches_stock_logits():
+    shape = (4096, 1280)
+    raw, rng = packed(14, shape, 20504)
+    projection = nn.Linear(shape[1], shape[0], bias=False)
+    packed_weight = mx.array(raw)
+    projection.weight = dequantize(packed_weight, 14, shape)
+    object.__setattr__(projection, "_packed_q6", packed_weight)
+    x = mx.array(rng.standard_normal((1, 17, shape[1]), dtype=np.float32), mx.bfloat16)
+    for rows in (1, 6, 16, 17):
+        actual = project_logits(x[:, :rows], projection)
+        expected = project_logits(x[:, :rows], projection.weight)
+        np.testing.assert_array_equal(actual.view(mx.uint32), expected.view(mx.uint32))
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")

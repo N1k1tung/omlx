@@ -278,7 +278,7 @@ def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
     final = model.mtp[-1]
-    return project_logits(final.norm(h), model.head.weight), h
+    return project_logits(final.norm(h), model.head), h
 
 
 def proposal_hidden(model, input_ids, cache, draft_length=None):
@@ -339,7 +339,7 @@ def _proposal_body(model, hidden_only=False):
         if hidden_only:
             return h
         final = model.mtp[-1]
-        return project_logits(final.norm(h), model.head.weight), h
+        return project_logits(final.norm(h), model.head), h
 
     return body
 

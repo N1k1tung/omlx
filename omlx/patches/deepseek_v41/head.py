@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Vocabulary projection with BF16 storage and FP32 accumulation/output."""
+"""Vocabulary projection with FP32 accumulation/output."""
 
 from functools import cache
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from . import decode_nax
 
@@ -46,7 +47,11 @@ def _kernel():
 
 def project_logits(x, weight):
     """Keep the full logits contract for prefill and multi-token verification."""
-    y = decode_nax.head_bf16_nax(x, weight)
+    packed_q6 = None
+    if isinstance(weight, nn.Module):
+        packed_q6 = getattr(weight, "_packed_q6", None)
+        weight = weight.weight
+    y = decode_nax.head_bf16_nax(x, weight, packed_q6=packed_q6)
     if y is not None:
         return y
     rows, width = weight.shape

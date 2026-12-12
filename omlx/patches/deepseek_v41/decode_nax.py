@@ -912,11 +912,15 @@ _HEAD_BF16_SOURCE = r"""
     const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
     const int n0 = int(threadgroup_position_in_grid.x) * 32;
 
-    const device bfloat16_t* wrow[2][2];
+    decltype(w) wrow[2][2];
     OMLX_NAX_UNROLL
     for (int f = 0; f < 2; ++f)
         for (int i = 0; i < 2; ++i)
+#ifdef GGUF_Q6_HEAD
+            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 256) * sizeof(block_q6_K);
+#else
             wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * K + 16 * q4;
+#endif
     const device bfloat16_t* xrow[2];
     OMLX_NAX_UNROLL
     for (int i = 0; i < 2; ++i)
@@ -940,7 +944,15 @@ _HEAD_BF16_SOURCE = r"""
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f)
                 for (int i = 0; i < 2; ++i) {
+#ifdef GGUF_Q6_HEAD
+                    const uint at = 64 * g + 16 * q4 + 4 * j;
+                    const device auto* block = (const device block_q6_K*)wrow[f][i] + at / 256;
+                    const float scale = float(block->d) * float(block->scales[(at % 256) / 16]);
+                    const int4 codes = q6_code4((const device uchar*)block, at % 256);
+                    const auto wv = vec<bfloat16_t, 4>(float4(codes) * scale);
+#else
                     const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(wrow[f][i] + 64 * g + 4 * j);
+#endif
                     OMLX_NAX_UNROLL
                     for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wv[c];
                 }
@@ -1041,13 +1053,16 @@ def _swiglu_aq_kernel():
 
 
 @cache
-def _head_bf16_kernel():
+def _head_bf16_kernel(packed_q6):
+    header = _HEADER
+    if packed_q6:
+        header += "\n#define GGUF_Q6_HEAD\n" + gguf_header() + _GGUF_Q6_HEADER
     return mx.fast.metal_kernel(
-        name="v41_bf16_head_nax_fp32_output",
+        name=f"v41_{'q6' if packed_q6 else 'bf16'}_head_nax_fp32_output",
         input_names=["x", "w"],
         output_names=["y"],
         source=_HEAD_BF16_SOURCE,
-        header=_HEADER,
+        header=header,
     )
 
 
@@ -1284,7 +1299,7 @@ def shared_down_nax(hqs, partial, shared, c):
     )[0].reshape(nb_vecs, dim)
 
 
-def head_bf16_nax(x, weight):
+def head_bf16_nax(x, weight, *, packed_q6=None):
     """BF16 vocabulary head with FP32 accumulation/output on NAX for 1..MAX_ROWS rows.
 
     Uses a shape-only K split, so every row gets bit-identical FP32 logits across
@@ -1303,8 +1318,8 @@ def head_bf16_nax(x, weight):
     ):
         return None
     s = _k_split(rows, width // 64)
-    return _head_bf16_kernel()(
-        inputs=[x.reshape(nb_vecs, width), weight],
+    return _head_bf16_kernel(packed_q6 is not None)(
+        inputs=[x.reshape(nb_vecs, width), weight if packed_q6 is None else packed_q6],
         template=[("N", rows), ("K", width), ("NB", nb_vecs), ("S", s)],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),

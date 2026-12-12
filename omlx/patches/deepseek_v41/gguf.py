@@ -40,14 +40,16 @@ def row_bytes(width, qtype):
 
 
 def dense_weight(name, qtype=None, *, nax=False):
-    return name in (
-        "language_model.head.weight",
-        "language_model.embed.weight",
-    ) or (name.endswith(".wo_a.weight") and not dual_weight(name, qtype, nax=nax))
+    return name == "language_model.embed.weight" or (
+        (name == "language_model.head.weight" or name.endswith(".wo_a.weight"))
+        and not dual_weight(name, qtype, nax=nax)
+    )
 
 
 def dual_weight(name, qtype=None, *, nax=False):
     """Projections the fused decode kernels read packed and prefill reads dense."""
+    if name == "language_model.head.weight":
+        return nax and qtype == 14
     return (nax and qtype == 8 and name.endswith(".attn.wo_a.weight")) or name.endswith(
         (
             ".attn.wq_a.weight",

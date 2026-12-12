@@ -1257,7 +1257,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         x = self.norm(hc_pre(h, pre))
         if self.pipeline_size > 1:
             x = _gather_stage(x)
-        return x if skip_logits else project_logits(x, self.head.weight)
+        return x if skip_logits else project_logits(x, self.head)
 
     def _batched_decode_ok(self, input_ids, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.

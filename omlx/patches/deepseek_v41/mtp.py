@@ -124,7 +124,7 @@ class DSparkMixin:
 
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
-        return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
+        return project_logits(self.mtp[-1].norm(hidden), self.head)
 
     def dspark_markov(self, token_ids):
         return self.mtp[-1].markov_head(token_ids)
