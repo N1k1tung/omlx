@@ -4737,6 +4737,7 @@ def _context_copy_drafts(
     of exactly that many tokens replaces the drafter's block, except a
     verbatim copy on a target with 16-row windows, which may run past it.
     """
+    host = _dspark_host(gen_batch.model) if block is None else None
     if state.context_copy is None:
         # A wide copy verifies MAX_COPY + 1 rows. A declared verify cap decides
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
@@ -4751,6 +4752,7 @@ def _context_copy_drafts(
             wide_after_one_window=getattr(
                 _drafter_for(gen_batch.model), "wide_after_one_window", False
             ),
+            wide_copy_token=getattr(host, "_omlx_mtp_wide_copy_token", None),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4758,7 +4760,7 @@ def _context_copy_drafts(
     room = (
         gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
     )
-    if block is None and _dspark_host(gen_batch.model) is not None:
+    if host is not None:
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth

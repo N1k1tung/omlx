@@ -5773,6 +5773,41 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
 
 
+@pytest.mark.parametrize(
+    "match, marker, recent, width",
+    [
+        (31, 100, True, 5),
+        (32, 100, True, 15),
+        (32, 150, True, 5),
+        (32, 100, False, 5),
+        (64, 170, False, 15),
+    ],
+)
+def test_dspark_widens_recent_tool_copies(match, marker, recent, width):
+    source = list(range(100, 200))
+    host = SimpleNamespace(
+        _omlx_dspark_decode_enabled=True,
+        _omlx_mtp_max_verify_rows=16,
+        _omlx_mtp_wide_copy_token=marker,
+    )
+    batch = SimpleNamespace(
+        model=SimpleNamespace(_language_model=host),
+        tokens=[[0] if recent else [0] + source],
+        max_tokens=[512],
+        _num_tokens=[0],
+    )
+    state = SimpleNamespace(context_copy=None, depth=5)
+    emitted = (source if recent else []) + source[:match - 6]
+    assert bg._context_copy_drafts(batch, state, emitted) == source[match - 6:match - 1]
+    batch.tokens[0].extend(emitted)
+    state.context_copy.observe(5, 5)
+    copied = bg._context_copy_drafts(batch, state, source[match - 6:match])
+    assert copied == source[match:match + width]
+    state.context_copy.observe(1, width)
+    batch.tokens[0].extend(source[match - 6:match])
+    assert bg._context_copy_drafts(batch, state, []) == source[match:match + 5]
+
+
 @pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
 def test_block_drafter_widens_after_one_matched_window(short_match, width):
     source = list(range(100, 180))

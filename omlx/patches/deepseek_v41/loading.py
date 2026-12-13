@@ -24,6 +24,7 @@ from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
+from .encoding import dsml_token
 from .gguf_quant import GGUFEmbedding, GGUFProjection, dequantize, row_bytes
 from .model import Model
 from .processing import Processor
@@ -551,6 +552,10 @@ def load(
                 f"Incomplete V4.1 checkpoint; missing={sorted(expected-seen)[:8]}, extra={sorted(seen-expected)[:8]}"
             )
         tokenizer = PreTrainedTokenizerFast.from_pretrained(path)
+        if gguf:
+            model.language_model._omlx_mtp_wide_copy_token = tokenizer.get_added_vocab().get(
+                dsml_token
+            )
         from .tool_parser import parse_tool_call, tool_call_end, tool_call_start
 
         tokenizer.has_tool_calling = True

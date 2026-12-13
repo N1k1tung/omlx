@@ -39,6 +39,7 @@ import numpy as np
 MAX_COPY = 15
 _NARROW_COPY = 7
 _MAX_MATCH = 64
+_TOOL_MATCH = 32
 _ENTER_MATCH = 12
 _MIN_COPY = 2
 _CANDIDATES = 32
@@ -62,11 +63,18 @@ class ContextCopy:
     """
 
     def __init__(
-        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+        self,
+        wide_window: bool = False,
+        *,
+        wide_after_one_window: bool = False,
+        wide_copy_token: int | None = None,
     ) -> None:
-        """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
+        """A wide window verifies 16 rows. The optional tool marker permits
+        shorter matches when copying from tokens appended since the last rebuild.
+        """
         self._wide_window = wide_window
         self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._wide_copy_token = wide_copy_token
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -134,7 +142,8 @@ class ContextCopy:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
-        candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
+        recent = self._recent.get(key, ())[-_CANDIDATES:]
+        candidates = list(reversed(recent))
         if len(candidates) < _CANDIDATES:
             lo = int(np.searchsorted(self._sorted_keys, key, "left"))
             hi = int(np.searchsorted(self._sorted_keys, key, "right"))
@@ -155,7 +164,15 @@ class ContextCopy:
                     break
         if best_len < _ENTER_MATCH:
             return []
-        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
+        verbatim = self._wide_window and self._wide and (
+            best_len >= self._wide_match
+            or (
+                self._wide_copy_token is not None
+                and best_len >= _TOOL_MATCH
+                and best_end in recent
+                and self._wide_copy_token in ids[-best_len:]
+            )
+        )
         if verbatim:
             take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
         else:
