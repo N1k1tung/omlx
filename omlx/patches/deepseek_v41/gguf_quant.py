@@ -3,6 +3,7 @@
 
 from functools import cache
 from pathlib import Path
+from weakref import ref
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -25,7 +26,6 @@ def _kernel(qtype, dequant=False):
     if dequant:
         source = f"""
             uint i = thread_position_in_grid.x;
-            if (i >= COUNT / 16) return;
             size_t k = size_t(i) * 16;
             size_t offset = (k / {block}) * {size};
             float4x4 v;
@@ -69,10 +69,12 @@ def dequantize(weight, qtype, shape, dtype=mx.bfloat16):
     count = 1
     for dim in shape:
         count *= dim
+    if not count:
+        return mx.zeros(shape, dtype)
     return _kernel(qtype, True)(
         inputs=[weight],
-        template=[("COUNT", count), ("O", dtype)],
-        grid=((count // 16 + 255) // 256 * 256, 1, 1),
+        template=[("O", dtype)],
+        grid=(count // 16, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[tuple(shape)],
         output_dtypes=[dtype],
@@ -413,6 +415,24 @@ def rows_projection(projection, x, rows_per_simdgroup=4, simdgroups=8):
         output_shapes=[(rows, projection.output_dims)],
         output_dtypes=[x.dtype],
     )[0]
+
+
+class GGUFEmbedding(nn.Module):
+    """Gather packed token rows before decoding them to BF16."""
+
+    def __init__(self, model, weight, qtype):
+        super().__init__()
+        self._model = ref(model)
+        self.weight = weight
+        self.qtype = qtype
+        self.dims = model.config.dim
+
+    def __call__(self, ids):
+        rows = dequantize(self.weight[ids], self.qtype, (*ids.shape, self.dims))
+        # The load-time FP16 recast skips packed U8 parameters.
+        if getattr(self._model(), "_omlx_fp16_recast", False):
+            return rows.astype(mx.float16)
+        return rows
 
 
 class GGUFProjection(nn.Module):

@@ -27,6 +27,7 @@ from omlx.patches.deepseek_v41.gguf_quant import (
     row_bytes,
 )
 from omlx.patches.deepseek_v41.head import project_logits
+from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
 # Recorded independently with llama.cpp gguf-py CPU dequantize + NumPy dot.
 # Each seed exercises every block's grid/sign/scale bytes, two expert choices,
@@ -214,6 +215,10 @@ def test_load_without_final_shard_retains_original_engram(
             qtype = 14
             head_raw, _ = packed(qtype, value.shape, len(tensors))
             raw = head_raw
+        elif ggname == "token_embd.weight":
+            qtype = 8
+            raw, _ = packed(qtype, value.shape, len(tensors))
+            expected_packed[name] = raw
         tensors.append((ggname, value.shape, qtype, raw.tobytes()))
     count = len(tensors) + 1
     part(folder, 0, 3, count, [], reference.config)
@@ -248,6 +253,14 @@ def test_load_without_final_shard_retains_original_engram(
         for name, raw in expected_packed.items():
             value = dict(tree_flatten(model.parameters()))[name]
             np.testing.assert_array_equal(value, raw)
+        embed = model.language_model.embed
+        shape = reference.language_model.embed.weight.shape
+        tokens = mx.array([[shape[0] - 1, 0, 3], [3, 0, 3]])
+        expected = dequantize(embed.weight, 8, shape)[tokens]
+        np.testing.assert_array_equal(
+            embed(tokens).view(mx.uint16), expected.view(mx.uint16)
+        )
+        assert embed(tokens[:, :0]).shape == (2, 0, shape[1])
         wo_a = model.language_model.layers[0].attn.wo_a
         if is_nax_available():
             np.testing.assert_array_equal(wo_a.weight, wo_a_raw)
@@ -281,6 +294,10 @@ def test_load_without_final_shard_retains_original_engram(
                     ("vision.", "aligner.", "image_", "language_model.mtp.")
                 ):
                     np.testing.assert_array_equal(actual[name], value)
+        cast_bf16_params_to_fp16(model)
+        np.testing.assert_array_equal(
+            embed(tokens).view(mx.uint16), expected.astype(mx.float16).view(mx.uint16)
+        )
     finally:
         model.close()
         reference.close()

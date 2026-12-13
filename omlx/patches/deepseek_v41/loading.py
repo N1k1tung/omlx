@@ -24,7 +24,7 @@ from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
-from .gguf_quant import GGUFProjection, dequantize, row_bytes
+from .gguf_quant import GGUFEmbedding, GGUFProjection, dequantize, row_bytes
 from .model import Model
 from .processing import Processor
 from .quantization import QuantizedProjection
@@ -438,7 +438,11 @@ def load(
                             ):
                                 raise ValueError(f"Invalid GGUF projection shape: {name}")
                             weight = values[name + ".weight"]
-                            if gguf and name == "language_model.head":
+                            if gguf and name == "language_model.embed":
+                                model.language_model.embed = GGUFEmbedding(
+                                    model, weight, spec["qtype"]
+                                )
+                            elif gguf and name == "language_model.head":
                                 # The FP16 recast visits only model parameters.
                                 object.__setattr__(
                                     model.language_model.head, "_packed_q6", weight

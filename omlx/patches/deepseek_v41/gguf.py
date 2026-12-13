@@ -40,7 +40,7 @@ def row_bytes(width, qtype):
 
 
 def dense_weight(name, qtype=None, *, nax=False):
-    return name == "language_model.embed.weight" or (
+    return (
         (name == "language_model.head.weight" or name.endswith(".wo_a.weight"))
         and not dual_weight(name, qtype, nax=nax)
     )
