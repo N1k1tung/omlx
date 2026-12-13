@@ -17,6 +17,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from .. import row_exact_gemv
 from . import decode_layer as DL
 from . import decode_moe as DM
 from . import decode_nax as DN
@@ -405,6 +406,10 @@ def _rows(p, v):
     projection runs as qmm, which rounds the dequantized weights to the activation dtype)."""
     if v.shape[1] == 1:
         return p(v)
+    if type(p) is nn.Linear and "bias" not in p:
+        y = row_exact_gemv.linear(p.weight, v)
+        if y is not None:
+            return y
     if (
         isinstance(p, QuantizedProjection)
         and p.mode == "affine" and p.bits == 8

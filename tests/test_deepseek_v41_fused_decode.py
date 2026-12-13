@@ -25,6 +25,7 @@ from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.oqh.trellis import TrellisExperts, install
+from omlx.patches import row_exact_gemv
 from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
@@ -226,6 +227,29 @@ def test_verifier_projections_keep_single_row_arithmetic(monkeypatch, dtype, sto
         assert mx.array_equal(actual, expected).item()
     eligible = (mode, bits) == ("affine", 8) and (dtype == storage_dtype or dtype == mx.float32)
     assert called == ([dtype] * 5 if eligible else [])
+
+
+def test_dense_verifier_projections_match_serial_decode(monkeypatch):
+    c = replace(config(), dim=5120, q_lora_rank=1280, index_n_heads=32)
+    idx = Indexer(c, 1)
+    comp = Compressor(c, 1)
+    batched = []
+    linear = row_exact_gemv.linear
+
+    def tracked(weight, x):
+        y = linear(weight, x)
+        if y is not None:
+            batched.append(weight.shape)
+        return y
+
+    monkeypatch.setattr(row_exact_gemv, "linear", tracked)
+    for p in (idx.wq_b, idx.wk, comp.wkv, idx.weights_proj):
+        p.weight = _parameter(735, "weight", p.weight.shape)
+        x = _parameter(736, "input", (1, 6, p.weight.shape[1]))
+        expected = mx.concatenate([p(x[:, i:i+1]) for i in range(6)], 1)
+        actual = decode_fused._rows(p, x)
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+    assert batched == [(4096, 1280), (128, 512), (512, 5120)]
 
 
 # 384 is a tensor-parallel expert slice: its down projection ends in a part-lane step.
