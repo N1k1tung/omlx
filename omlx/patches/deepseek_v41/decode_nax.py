@@ -1150,7 +1150,7 @@ def gguf_wo_a_nax(x, projection):
     split = 8
     if (
         projection.qtype != GGUF_Q8[1]
-        or not 1 <= rows <= 6
+        or not 1 <= rows <= MAX_ROWS
         or outputs % (groups * 32)
         or width % (split * 64)
         or not nax_enabled()

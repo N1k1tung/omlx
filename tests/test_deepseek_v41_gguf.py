@@ -1130,15 +1130,16 @@ def test_gguf_q6_head_matches_stock_logits():
 def test_gguf_grouped_wo_a_preserves_bf16_coefficients_and_row_order():
     raw, rng = packed(8, (64, 512), 20503)
     weight = GGUFProjection(mx.array(raw), qtype=8, input_dims=512, dense=True)
-    x = mx.array(rng.integers(-2, 3, size=(7, 2, 512)), dtype=mx.bfloat16)
+    x = mx.array(rng.integers(-2, 3, size=(17, 2, 512)), dtype=mx.bfloat16)
     w = np.asarray(weight._dense.astype(mx.float32), dtype=np.float64).reshape(2, 32, 512)
     inputs = np.asarray(x.astype(mx.float32), dtype=np.float64)
-    result = np.einsum("bgd,grd->bgr", inputs[:6], w).reshape(6, 64)
+    result = np.einsum("bgd,grd->bgr", inputs[:16], w).reshape(16, 64)
     expected = mx.array(result, dtype=mx.bfloat16)
-    actual = df.DN.gguf_wo_a_nax(x[:6], weight)
-    np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
-    one = df.DN.gguf_wo_a_nax(x[5:6], weight)
-    np.testing.assert_array_equal(one.view(mx.uint16), actual[-1:].view(mx.uint16))
+    for rows in (1, 6, 7, 9, 16):
+        actual = df.DN.gguf_wo_a_nax(x[:rows], weight)
+        np.testing.assert_array_equal(
+            actual.view(mx.uint16), expected[:rows].view(mx.uint16)
+        )
     assert df.DN.gguf_wo_a_nax(x, weight) is None
 
 
