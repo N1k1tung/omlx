@@ -13,6 +13,7 @@ from functools import cache
 import mlx.core as mx
 
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, nax_indexer_available
+from .decode_nax import MAX_ROWS
 from .packed_attention import rounded_packed_attention
 
 _HEADER = r"""
@@ -1204,6 +1205,8 @@ def _radix_index_topk(
             blocks = mx.sort(mx.where(values > -float("inf"), blocks, -1), axis=-1)
         else:
             blocks = mx.zeros((1, end - begin, 0), mx.int32)
+        if q.shape[1] <= min(group, MAX_ROWS):
+            return ids, blocks
         # Build the next group while this one runs; keep one group in flight.
         if pending:
             mx.eval(*pending)

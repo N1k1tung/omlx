@@ -445,16 +445,20 @@ def test_multiway_merge_exact_rank_with_duplicate_ids(count, runs):
     np.testing.assert_array_equal(actual[1], np.concatenate(expected_ids, axis=-1))
 
 
-@pytest.mark.parametrize("length", [1, 4, 65, 512])
-def test_single_tile_index_stays_lazy_and_matches_streaming(monkeypatch, length):
+@pytest.mark.parametrize(
+    "length,width", [(1, 137), (4, 137), (16, 4103), (65, 137), (512, 137)]
+)
+def test_single_tile_index_stays_lazy_and_matches_streaming(monkeypatch, length, width):
     from omlx.patches.deepseek_v41.kernels import packed_index_topk
 
     mx.random.seed(106)
     q = mx.random.normal((1, length, 8, 32))
-    keys = pack_activation(mx.random.normal((1, 137, 32)), 4)
+    keys = pack_activation(mx.random.normal((1, width, 32)), 4)
     weights = mx.random.normal((1, length, 8))
-    args = (q, keys, weights, 128, 1, 17)
-    expected = packed_index_topk(*args, block_count=3, block_size=8, chunk_size=32)
+    args = (q, keys, weights, width - 9, 1, 17)
+    with monkeypatch.context() as patch:
+        patch.setattr(kernels, "_RADIX_MIN_KEYS", width + 1)
+        expected = packed_index_topk(*args, block_count=3, block_size=8, chunk_size=32)
     mx.eval(expected)
 
     def unexpected_submission(*arrays):
