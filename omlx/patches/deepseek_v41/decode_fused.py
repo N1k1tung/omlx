@@ -35,7 +35,7 @@ from .activation import rope_activation
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
-def _cos_sin(c, compressed, start):
+def _cos_sin_nb(c, compressed, starts, rows=1):
     from .language import _rope_table
 
     params = (
@@ -46,8 +46,9 @@ def _cos_sin(c, compressed, start):
         c.beta_fast,
         c.beta_slow,
     )
-    cos, sin = _rope_table(params, (start, start + 1, 1))
-    return cos.reshape(-1), sin.reshape(-1)
+    if len(starts) == 1:
+        return _rope_table(params, (starts[0], starts[0] + rows, 1))
+    return _rope_table(params, ("at", *(s + j for s in starts for j in range(rows))))
 
 
 @lru_cache(maxsize=None)
@@ -317,7 +318,7 @@ def compress_index(att, x, qr, cache, shared, start, c):
     if layer in c.index_source_layers:
         idx = att.indexer
         _update_index_keys(idx, latent, cache, shared, start, start + 1, ratio, x.dtype)
-        q, weights = _index_queries(idx, x3, qr.reshape(1, 1, -1), [start])
+        q, weights = _index_queries(idx, x3, qr.reshape(1, 1, -1), range(start, start + 1))
         shared["idx"] = idx.select(q, weights, shared, start, ratio)
     if latent is not None:
         from .language import rope
@@ -728,7 +729,8 @@ def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
         qa, kv_in = att.wq_a(x), att.wkv(x)
     else:
         qa, kv_in = gemv_fp8(xq, att.wq_a, att.wkv, tiles)
-    cos, sin = _cos_sin(c, bool(ratio), start)
+    cos, sin = _cos_sin_nb(c, bool(ratio), [start])
+    cos, sin = cos.reshape(-1), sin.reshape(-1)
     qr, qrq, packed = attn_mid(att, qa, kv_in, cos, sin, c)
     if trellis:
         q = _trellis_q(att, qr[None], cos, sin, c).reshape(-1)
@@ -850,11 +852,6 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
         grid=((na + nb + 7) // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(b_n * na,), (b_n * max(nb, 1),)], output_dtypes=[mx.bfloat16, mx.bfloat16])
     return ya.reshape(b_n, na), (yb.reshape(b_n, nb) if b is not None else None)
-
-
-def _cos_sin_nb(c, compressed, starts):
-    trig = [_cos_sin(c, compressed, s) for s in starts]
-    return mx.stack([t[0] for t in trig]), mx.stack([t[1] for t in trig])
 
 
 def attn_mid_nb(att, qa, kv_in, cos, sin, c, quantize_query=True):
@@ -1218,8 +1215,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     # tiles, as their batched decode does.
     mx_tiles = tiles and b_n > 1
     qa, kv_in = _qa_kv_nb(att, x, xq, mx_tiles, True)
-    positions = [s + j for s in starts for j in range(r_n)]
-    cos, sin = _cos_sin_nb(c, bool(ratio), positions)
+    cos, sin = _cos_sin_nb(c, bool(ratio), starts, r_n)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
     q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, True)
     oq = _verify_attention_nb(att, x, qr, q, packed, cos, sin, caches, shareds, starts, r_n, c)
@@ -1300,8 +1296,7 @@ def _gguf_block(blk, h, pre, caches, shareds, starts, c):
     if dense_wo_a.dtype == mx.bfloat16:
         qa, kv_in = gemv_fp8_nb(x, att.wq_a, att.wkv, mma=pair_tiles)
         ratio = c.compress_ratios[att._layer]
-        positions = [start + j for start in starts for j in range(rn)]
-        cos, sin = _cos_sin_nb(c, bool(ratio), positions)
+        cos, sin = _cos_sin_nb(c, bool(ratio), starts, rn)
         qr, _, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c, quantize_query=False)
         q = wqb_rope_nb(att, qr, cos, sin, c, tiles)
         if bn > 1 and rn == 1:

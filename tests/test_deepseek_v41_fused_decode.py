@@ -379,6 +379,20 @@ def test_offloaded_experts_decode_on_the_unfused_path(tmp_path):
         plan.close()
 
 
+@pytest.mark.parametrize("starts,rows", [([65534], 6), ([9, 9, 3], 2)])
+def test_verify_reuses_rope_tables_in_request_order(starts, rows):
+    c = replace(config(), original_seq_len=65536)
+    tables = decode_fused._cos_sin_nb(c, True, starts, rows)
+    again = decode_fused._cos_sin_nb(c, True, starts, rows)
+    singles = [
+        decode_fused._cos_sin_nb(c, True, [pos])
+        for start in starts for pos in range(start, start + rows)
+    ]
+    for table, reused, parts in zip(tables, again, zip(*singles)):
+        assert table is reused
+        np.testing.assert_array_equal(table, mx.concatenate(parts))
+
+
 @pytest.mark.parametrize("batch", [8, 12, 16])
 def test_batched_index_queries_match_each_request_alone(batch):
     """At the checkpoint's sizes, where MLX takes qmm from 12 rows of a quantized projection."""
