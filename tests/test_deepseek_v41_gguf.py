@@ -571,7 +571,8 @@ def test_gguf_fused_moe_keeps_unquantized_activations(formats, rows):
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
 @pytest.mark.parametrize("shared_qtype", [8, 13])
-def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype):
+@pytest.mark.parametrize("rows, parts", [(6, 2), (16, 4)])
+def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype, rows, parts):
     from test_deepseek_v41 import tiny
 
     from omlx.patches.deepseek_v41 import decode_moe as dm
@@ -590,13 +591,15 @@ def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype):
             name,
             gguf_module(getattr(moe.shared_experts, name), shared_qtype, 71 + qt),
         )
-    x = mx.random.normal((6, c.dim)).astype(mx.bfloat16)
+    x = mx.random.normal((rows, c.dim)).astype(mx.bfloat16)
     out, ids, weights = dm.fused_decode_moe_nb(moe, x, c, reuse_routes=True)
     _, stock_ids, stock_weights = dm.fused_decode_moe_nb(moe, x, c, mma=False)
     np.testing.assert_array_equal(ids, stock_ids)
     np.testing.assert_array_equal(weights, stock_weights)
-    narrow = dm.fused_decode_moe_nb(moe, x[:3], c)[0]
-    np.testing.assert_array_equal(out[:3].view(mx.uint16), narrow.view(mx.uint16))
+    narrow = mx.concatenate(
+        [dm.fused_decode_moe_nb(moe, part, c)[0] for part in mx.split(x, parts)]
+    )
+    np.testing.assert_array_equal(out.view(mx.uint16), narrow.view(mx.uint16))
 
 
 @pytest.mark.parametrize("rows", [4, 6, 16])

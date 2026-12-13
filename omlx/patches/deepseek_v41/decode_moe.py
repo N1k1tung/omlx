@@ -1264,7 +1264,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None, *, reuse_routes=False):
     shared_format = formats[3]
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
     gguf_nax = (
-        gguf and mma is None and 3 <= nb <= 6 and x.dtype == mx.bfloat16
+        gguf and mma is None and 3 <= nb <= DN.MAX_ROWS and x.dtype == mx.bfloat16
         and (dim, inter, topk) == (5120, 2304, 6)
         and shared_format in DN.GGUF_SHARED_UP_HEADERS
         and formats[3:] == (shared_format,) * 3 and DN.nax_enabled()
