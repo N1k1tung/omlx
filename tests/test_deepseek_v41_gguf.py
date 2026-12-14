@@ -136,10 +136,11 @@ def part(path, number, count, total, tensors, config):
 
 
 @pytest.mark.parametrize(
-    "preserve_mtp,atomic", [(False, False), (True, False), (True, True)]
+    "preserve_mtp,atomic,head_qtype",
+    [(False, False, 14), (True, False, 14), (True, True, 14), (True, True, 13)],
 )
 def test_load_without_engram_shard_retains_original_engram(
-    tmp_path, monkeypatch, preserve_mtp, atomic
+    tmp_path, monkeypatch, preserve_mtp, atomic, head_qtype
 ):
     from test_deepseek_v41 import write_checkpoint
 
@@ -224,7 +225,7 @@ def test_load_without_engram_shard_retains_original_engram(
             wo_a_raw, _ = packed(qtype, value.shape, len(tensors))
             raw = wo_a_raw
         elif name == head_name:
-            qtype = 14
+            qtype = head_qtype
             head_raw, _ = packed(qtype, value.shape, len(tensors))
             raw = head_raw
         elif ggname == "token_embd.weight":
@@ -296,12 +297,13 @@ def test_load_without_engram_shard_retains_original_engram(
         dense_wo_a = getattr(wo_a, "_dense", wo_a.weight)
         assert mx.array_equal(dense_wo_a.view(mx.uint16), expected_wo_a.view(mx.uint16)).item()
         head = model.language_model.head
-        expected_head = dequantize(mx.array(head_raw), 14, head_shape)
+        expected_head = dequantize(mx.array(head_raw), head_qtype, head_shape)
         np.testing.assert_array_equal(
             head.weight.view(mx.uint16), expected_head.view(mx.uint16)
         )
         if is_nax_available():
-            np.testing.assert_array_equal(head._packed_q6, head_raw)
+            assert head._packed_head[0] == head_qtype
+            np.testing.assert_array_equal(head._packed_head[1], head_raw)
         table = model.language_model.layers[0].engram.embed
         ids = mx.array([0, 3, 71])
         np.testing.assert_array_equal(
@@ -1149,13 +1151,14 @@ def test_gguf_dense_copy_stays_out_of_parameters_and_matches_packed():
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-def test_gguf_q6_head_matches_stock_logits():
+@pytest.mark.parametrize("qtype", (13, 14))
+def test_gguf_packed_head_matches_stock_logits(qtype):
     shape = (4096, 1280)
-    raw, rng = packed(14, shape, 20504)
+    raw, rng = packed(qtype, shape, 20504)
     projection = nn.Linear(shape[1], shape[0], bias=False)
     packed_weight = mx.array(raw)
-    projection.weight = dequantize(packed_weight, 14, shape)
-    object.__setattr__(projection, "_packed_q6", packed_weight)
+    projection.weight = dequantize(packed_weight, qtype, shape)
+    object.__setattr__(projection, "_packed_head", (qtype, packed_weight))
     x = mx.array(rng.standard_normal((1, 17, shape[1]), dtype=np.float32), mx.bfloat16)
     for rows in (1, 6, 16, 17):
         actual = project_logits(x[:, :rows], projection)

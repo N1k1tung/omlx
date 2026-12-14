@@ -446,7 +446,9 @@ def load(
                             elif gguf and name == "language_model.head":
                                 # The FP16 recast visits only model parameters.
                                 object.__setattr__(
-                                    model.language_model.head, "_packed_q6", weight
+                                    model.language_model.head,
+                                    "_packed_head",
+                                    (spec["qtype"], weight),
                                 )
                                 values[name + ".weight"] = dequantize(
                                     weight, spec["qtype"], logical

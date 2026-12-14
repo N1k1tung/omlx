@@ -697,6 +697,13 @@ inline void q6_nax_accum(
 """
 
 _GGUF_Q5_HEADER = r"""
+inline int4 q5_code4(const device uchar* b, uint k) {
+    const uint g = k / 32, i = k % 32;
+    const uint lo = gguf_u32(b + 48 + 32 * (g / 2) + i) >> (4 * (g & 1));
+    const uint hi = gguf_u32(b + 16 + i) >> g;
+    return int4(as_type<uchar4>((lo & 0x0f0f0f0fu) | ((hi & 0x01010101u) << 4)));
+}
+
 template <int K, int S, int NB>
 inline void q5_nax_accum(
     const device bfloat16_t* x, const device uchar* packed, int n0, int sg,
@@ -767,6 +774,10 @@ _GGUF_HEADERS = {
     GGUF_Q8: _GGUF_Q8_HEADER,
     GGUF_Q5: _GGUF_Q5_HEADER,
     GGUF_Q6: _GGUF_Q6_HEADER,
+}
+_GGUF_HEAD_HEADERS = {
+    13: ("GGUF_Q5_HEAD", "q5", _GGUF_Q5_HEADER),
+    14: ("GGUF_Q6_HEAD", "q6", _GGUF_Q6_HEADER),
 }
 GGUF_SHARED_UP_HEADERS = {
     fmt: tile_header + _nax_role_macros((("S1", fmt), ("S3", fmt)))
@@ -918,6 +929,8 @@ _HEAD_BF16_SOURCE = r"""
         for (int i = 0; i < 2; ++i)
 #ifdef GGUF_Q6_HEAD
             wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 256) * sizeof(block_q6_K);
+#elif defined(GGUF_Q5_HEAD)
+            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 256) * sizeof(block_q5_K);
 #else
             wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * K + 16 * q4;
 #endif
@@ -944,12 +957,19 @@ _HEAD_BF16_SOURCE = r"""
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f)
                 for (int i = 0; i < 2; ++i) {
-#ifdef GGUF_Q6_HEAD
                     const uint at = 64 * g + 16 * q4 + 4 * j;
+#ifdef GGUF_Q6_HEAD
                     const device auto* block = (const device block_q6_K*)wrow[f][i] + at / 256;
                     const float scale = float(block->d) * float(block->scales[(at % 256) / 16]);
                     const int4 codes = q6_code4((const device uchar*)block, at % 256);
                     const auto wv = vec<bfloat16_t, 4>(float4(codes) * scale);
+#elif defined(GGUF_Q5_HEAD)
+                    const device auto* block = (const device block_q5_K*)wrow[f][i] + at / 256;
+                    const uchar2 sm = get_scale_min_k4_just2((at % 256) / 32, 0, block->scales);
+                    const float scale = float(block->d) * float(sm[0]);
+                    const float bias = float(block->dmin) * float(sm[1]);
+                    const int4 codes = q5_code4((const device uchar*)block, at % 256);
+                    const auto wv = vec<bfloat16_t, 4>(float4(codes) * scale - bias);
 #else
                     const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(wrow[f][i] + 64 * g + 4 * j);
 #endif
@@ -1053,12 +1073,14 @@ def _swiglu_aq_kernel():
 
 
 @cache
-def _head_bf16_kernel(packed_q6):
+def _head_bf16_kernel(qtype):
     header = _HEADER
-    if packed_q6:
-        header += "\n#define GGUF_Q6_HEAD\n" + gguf_header() + _GGUF_Q6_HEADER
+    tag = "bf16"
+    if qtype is not None:
+        macro, tag, packed_header = _GGUF_HEAD_HEADERS[qtype]
+        header += f"\n#define {macro}\n" + gguf_header() + packed_header
     return mx.fast.metal_kernel(
-        name=f"v41_{'q6' if packed_q6 else 'bf16'}_head_nax_fp32_output",
+        name=f"v41_{tag}_head_nax_fp32_output",
         input_names=["x", "w"],
         output_names=["y"],
         source=_HEAD_BF16_SOURCE,
@@ -1299,11 +1321,12 @@ def shared_down_nax(hqs, partial, shared, c):
     )[0].reshape(nb_vecs, dim)
 
 
-def head_bf16_nax(x, weight, *, packed_q6=None):
+def head_bf16_nax(x, weight, *, packed=None):
     """BF16 vocabulary head with FP32 accumulation/output on NAX for 1..MAX_ROWS rows.
 
     Uses a shape-only K split, so every row gets bit-identical FP32 logits across
-    all decode, draft, and verify row counts (1..MAX_ROWS).
+    all decode, draft, and verify row counts (1..MAX_ROWS). ``packed`` is the GGUF
+    loader's ``(qtype, uint8 weight)`` that the kernel decodes in place.
     """
     rows, width = int(weight.shape[0]), int(weight.shape[1])
     nb_vecs = x.size // width
@@ -1318,8 +1341,8 @@ def head_bf16_nax(x, weight, *, packed_q6=None):
     ):
         return None
     s = _k_split(rows, width // 64)
-    return _head_bf16_kernel(packed_q6 is not None)(
-        inputs=[x.reshape(nb_vecs, width), weight if packed_q6 is None else packed_q6],
+    return _head_bf16_kernel(None if packed is None else packed[0])(
+        inputs=[x.reshape(nb_vecs, width), weight if packed is None else packed[1]],
         template=[("N", rows), ("K", width), ("NB", nb_vecs), ("S", s)],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),

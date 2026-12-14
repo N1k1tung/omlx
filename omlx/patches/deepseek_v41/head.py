@@ -47,11 +47,11 @@ def _kernel():
 
 def project_logits(x, weight):
     """Keep the full logits contract for prefill and multi-token verification."""
-    packed_q6 = None
+    packed = None
     if isinstance(weight, nn.Module):
-        packed_q6 = getattr(weight, "_packed_q6", None)
+        packed = getattr(weight, "_packed_head", None)
         weight = weight.weight
-    y = decode_nax.head_bf16_nax(x, weight, packed_q6=packed_q6)
+    y = decode_nax.head_bf16_nax(x, weight, packed=packed)
     if y is not None:
         return y
     rows, width = weight.shape
