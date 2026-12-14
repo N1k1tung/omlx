@@ -1148,6 +1148,7 @@ def test_gguf_dense_copy_stays_out_of_parameters_and_matches_packed():
         assert dual_weight(name)
     assert not dual_weight("language_model.layers.0.ffn.experts.w1.weight")
     assert not dual_weight("language_model.layers.0.attn.wo_a.weight")
+    assert dual_weight("language_model.layers.0.attn.wo_a.weight", 13, nax=True)
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
@@ -1167,9 +1168,10 @@ def test_gguf_packed_head_matches_stock_logits(qtype):
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-def test_gguf_grouped_wo_a_preserves_bf16_coefficients_and_row_order():
-    raw, rng = packed(8, (64, 512), 20503)
-    weight = GGUFProjection(mx.array(raw), qtype=8, input_dims=512, dense=True)
+@pytest.mark.parametrize("qtype", (8, 13))
+def test_gguf_grouped_wo_a_preserves_bf16_coefficients_and_row_order(qtype):
+    raw, rng = packed(qtype, (64, 512), 20503)
+    weight = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=512, dense=True)
     x = mx.array(rng.integers(-2, 3, size=(17, 2, 512)), dtype=mx.bfloat16)
     w = np.asarray(weight._dense.astype(mx.float32), dtype=np.float64).reshape(2, 32, 512)
     inputs = np.asarray(x.astype(mx.float32), dtype=np.float64)

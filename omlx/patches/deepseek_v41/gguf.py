@@ -53,7 +53,7 @@ def dual_weight(name, qtype=None, *, nax=False):
     """Projections the fused decode kernels read packed and prefill reads dense."""
     if name == "language_model.head.weight":
         return nax and qtype in (13, 14)
-    return (nax and qtype == 8 and name.endswith(".attn.wo_a.weight")) or name.endswith(
+    return (nax and qtype in (8, 13) and name.endswith(".attn.wo_a.weight")) or name.endswith(
         (
             ".attn.wq_a.weight",
             ".attn.wkv.weight",

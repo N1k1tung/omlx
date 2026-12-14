@@ -33,6 +33,7 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_skinny_qmm import split as _nax_split
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
 
+from .gguf import FORMATS
 from .gguf_quant import header as gguf_header
 from .packed_attention import _READ
 
@@ -1089,12 +1090,16 @@ def _head_bf16_kernel(qtype):
 
 
 @cache
-def _gguf_wo_a_kernel():
+def _gguf_wo_a_kernel(qtype):
+    block, size, name = FORMATS[qtype]
     return mx.fast.metal_kernel(
-        name="v41_gguf_grouped_wo_a_q8",
+        name=f"v41_gguf_grouped_wo_a_{name}",
         input_names=["x", "w"],
         output_names=["y"],
-        header=_HEADER + gguf_header(),
+        header=_HEADER
+        + gguf_header()
+        + f"\n#define GGUF_WO_A_QT {qtype}\n#define GGUF_WO_A_BLOCK {block}"
+        + f"\n#define GGUF_WO_A_BYTES {size}\n",
         source=r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
@@ -1109,7 +1114,7 @@ def _gguf_wo_a_kernel():
     OMLX_NAX_UNROLL
     for (int f = 0; f < 2; ++f)
         for (int i = 0; i < 2; ++i)
-            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 32) * 34;
+            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / GGUF_WO_A_BLOCK) * GGUF_WO_A_BYTES;
     const device bfloat16_t* xrow[2];
     OMLX_NAX_UNROLL
     for (int i = 0; i < 2; ++i)
@@ -1127,7 +1132,7 @@ def _gguf_wo_a_kernel():
             for (int f = 0; f < 2; ++f)
                 for (int i = 0; i < 2; ++i) {
                     float values[8];
-                    gguf_decode8<8>(wrow[f][i] + (k0 / 32) * 34, k0 % 32, values);
+                    gguf_decode8<GGUF_WO_A_QT>(wrow[f][i] + (k0 / GGUF_WO_A_BLOCK) * GGUF_WO_A_BYTES, k0 % GGUF_WO_A_BLOCK, values);
                     OMLX_NAX_UNROLL
                     for (int j = 0; j < 8; ++j)
                         B[j / 4][f][4 * i + j % 4] = bfloat16_t(values[j]);
@@ -1166,19 +1171,19 @@ def _gguf_wo_a_kernel():
 
 
 def gguf_wo_a_nax(x, projection):
-    """Project grouped BF16 inputs using the original Q8_0 weights."""
+    """Project grouped BF16 inputs using the original Q8_0 or Q5_K weights."""
     rows, groups, width = x.shape
     outputs = projection.output_dims
     split = 8
     if (
-        projection.qtype != GGUF_Q8[1]
+        projection.qtype not in (GGUF_Q8[1], GGUF_Q5[1])
         or not 1 <= rows <= MAX_ROWS
         or outputs % (groups * 32)
         or width % (split * 64)
         or not nax_enabled()
     ):
         return None
-    return _gguf_wo_a_kernel()(
+    return _gguf_wo_a_kernel(projection.qtype)(
         inputs=[x, projection.weight],
         template=[
             ("G", groups), ("R", outputs // groups), ("N", outputs),
