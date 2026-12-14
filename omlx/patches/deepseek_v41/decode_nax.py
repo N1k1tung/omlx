@@ -44,6 +44,7 @@ GGUF_Q8 = ("gguf", 8, 32)
 GGUF_Q5 = ("gguf", 13, 256)
 GGUF_Q6 = ("gguf", 14, 256)
 GGUF_Q8_PAIR = (GGUF_Q8, GGUF_Q8)
+GGUF_Q5_PAIR = (GGUF_Q5, GGUF_Q5)
 GGUF_Q6_PAIR = (GGUF_Q6, GGUF_Q6)
 GGUF_SHARED_SPLIT = 8
 
@@ -776,6 +777,8 @@ _GGUF_HEADERS = {
     GGUF_Q5: _GGUF_Q5_HEADER,
     GGUF_Q6: _GGUF_Q6_HEADER,
 }
+_GGUF_SINGLE = {GGUF_Q8[1]: GGUF_Q8, GGUF_Q5[1]: GGUF_Q5, GGUF_Q6[1]: GGUF_Q6}
+_GGUF_PAIRS = {qtype: (fmt, fmt) for qtype, fmt in _GGUF_SINGLE.items()}
 _GGUF_HEAD_HEADERS = {
     13: ("GGUF_Q5_HEAD", "q5", _GGUF_Q5_HEADER),
     14: ("GGUF_Q6_HEAD", "q6", _GGUF_Q6_HEADER),
@@ -1002,7 +1005,7 @@ _HEAD_BF16_SOURCE = r"""
 @cache
 def _pair_kernel(formats):
     header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
-    if formats in (GGUF_Q8_PAIR, GGUF_Q6_PAIR):
+    if formats in (GGUF_Q8_PAIR, GGUF_Q5_PAIR, GGUF_Q6_PAIR):
         header += gguf_header() + _GGUF_HEADERS[formats[0]]
         input_names = ["x", "wa", "wb"]
     else:
@@ -1231,7 +1234,7 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     na, k = int(a.weight.shape[0]), int(a.input_dims)
     nb_rows = 0 if b is None else int(b.weight.shape[0])
     if a.mode == "gguf":
-        formats = GGUF_Q6_PAIR if a.qtype == GGUF_Q6[1] else GGUF_Q8_PAIR
+        formats = _GGUF_PAIRS[a.qtype]
         s = 8
         inputs = [x, a.weight, a.weight if b is None else b.weight]
     else:
@@ -1263,12 +1266,13 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     nq, k = c.n_heads * c.head_dim, c.q_lora_rank
     wq_b = att.wq_b
     if wq_b.mode == "gguf":
-        fmt = GGUF_Q6 if wq_b.qtype == GGUF_Q6[1] else GGUF_Q8
+        fmt = _GGUF_SINGLE[wq_b.qtype]
         inputs = [qrq, wq_b.weight, cos, sin]
     else:
         fmt = raw_weight_format(wq_b)
         inputs = [qrq.astype(mx.bfloat16), wq_b.weight, wq_b.scales, _biases(wq_b), cos, sin]
-    s = 8 if fmt == GGUF_Q6 else _k_split(nq, k // fmt[2])
+    groups = k // 32 if fmt == GGUF_Q5 else k // fmt[2]
+    s = 8 if fmt == GGUF_Q6 else _k_split(nq, groups)
     return _wqb_kernel(fmt)(
         inputs=inputs,
         template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],

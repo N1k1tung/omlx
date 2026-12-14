@@ -973,7 +973,7 @@ def test_gguf_attention_matrix_precision_and_row_consistency(qtype, dtype, monke
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-@pytest.mark.parametrize("qtype", [8, 14])
+@pytest.mark.parametrize("qtype", [8, 13, 14])
 def test_gguf_attention_pair_nax_precision_and_row_consistency(qtype, monkeypatch):
     from omlx.patches.deepseek_v41 import decode_fused as df
 
@@ -1008,7 +1008,7 @@ def test_gguf_attention_pair_nax_precision_and_row_consistency(qtype, monkeypatc
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-@pytest.mark.parametrize("qtype", [8, 14])
+@pytest.mark.parametrize("qtype", [8, 13, 14])
 def test_gguf_single_attention_nax_precision_and_row_consistency(qtype, monkeypatch):
     width = 1280 if qtype == 14 else 512
     raw, rng = packed(qtype, (64, width), 117)
