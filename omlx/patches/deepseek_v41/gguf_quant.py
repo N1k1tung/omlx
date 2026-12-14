@@ -223,10 +223,10 @@ def _nax_kernel(qt, rows, gathered=True):
 
 @cache
 def _nax_register_kernel(qt, rows, gathered=True):
-    """Decode IQ coefficients in SIMD registers; apply base scales in FP32."""
+    """Decode integer coefficients in SIMD registers and apply base scales in FP32."""
     _, size, name = FORMATS[qt]
     mm, sm, cols = (16, 16, 64) if rows == 32 else (32, 64, 128)
-    scale = 0.25 if qt == 18 else 0.125
+    scale = {11: 1.0, 18: 0.25}.get(qt, 0.125)
     # Group row tiles on grid x to reuse activations across output columns.
     swizzled = gathered and rows == 64
     tile = (
@@ -301,7 +301,7 @@ def _nax_register_kernel(qt, rows, gathered=True):
             _Pragma("clang loop unroll(full)")
             for(uint q=0;q<4;++q) {{
                 const uint n=n0+sc.y+(q&1)*8+(q>>1)*16;
-                packed[q]={{uint4(0),uint2(0)}};
+                packed[q]={{}};
                 if(n<N) {{
                     const size_t at=((size_t(expert)*N+n)*(K/256)+base/256)*{size};
                     packed[q]=gguf_quarter<{qt}>(w+at,sc.x/4);
@@ -322,7 +322,7 @@ def _nax_register_kernel(qt, rows, gathered=True):
                 const auto xy=t0.get_multidimensional_index(i);
                 if(n0+xy[0]>=N) continue;
                 const size_t at=((size_t(expert)*N+n0+xy[0])*(K/256)+base/256)*{size};
-                const float d=float(*reinterpret_cast<const device half*>(w+at))*{scale}f;
+                const float d=float(reinterpret_cast<const device block_{name}*>(w+at)->d)*{scale}f;
                 {accumulate}
             }}
         }}
@@ -526,7 +526,7 @@ class GGUFProjection(nn.Module):
             nax = rows >= 32
             registers = (
                 nax
-                and self.qtype in (16, 17, 18, 19, 22)
+                and self.qtype in (11, 16, 17, 18, 19, 22)
                 and x.dtype in (mx.bfloat16, mx.float16)
             )
             cols = 128 if registers and rows == 64 else 64 if rows == 32 else 32

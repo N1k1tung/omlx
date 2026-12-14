@@ -22,6 +22,7 @@ from .config import ModelConfig
 FORMATS = {
     8: (32, 34, "q8_0"),
     10: (256, 84, "q2_K"),
+    11: (256, 110, "q3_K"),
     13: (256, 176, "q5_K"),
     14: (256, 210, "q6_K"),
     16: (256, 66, "iq2_xxs"),
@@ -39,11 +40,13 @@ def row_bytes(width, qtype):
     return width // block * size
 
 
-def dense_weight(name, qtype=None, *, nax=False):
-    return (
-        (name == "language_model.head.weight" or name.endswith(".wo_a.weight"))
-        and not dual_weight(name, qtype, nax=nax)
-    )
+def dense_itemsize(name, qtype, *, nax=False):
+    """Bytes per element for weights stored only in dense form."""
+    if name.endswith((".hc_attn_fn", ".hc_ffn_fn")):
+        return 4
+    if name == "language_model.head.weight" or name.endswith(".wo_a.weight"):
+        return 0 if dual_weight(name, qtype, nax=nax) else 2
+    return 0
 
 
 def dual_weight(name, qtype=None, *, nax=False):
@@ -183,7 +186,7 @@ def read_header(path):
 
 
 def backbone_tensors(folder, config):
-    """Only the final, table-only shard may be absent; backbone gaps stay errors."""
+    """Only a standalone Engram shard may be omitted."""
     files = sorted(Path(folder).glob("*.gguf"))
     if not files:
         raise FileNotFoundError(f"No GGUF parts downloaded in {folder}")
@@ -193,6 +196,7 @@ def backbone_tensors(folder, config):
     if not isinstance(count, int) or count < 2 or not isinstance(total, int):
         raise GgufError("Expected a split DeepSeek V4.1 GGUF checkpoint")
     parts, tensors = set(), []
+    has_engram = False
     for file, (meta, items) in zip(files, headers):
         part = meta.get("split.no")
         match = SPLIT_RE.match(file.name)
@@ -210,19 +214,16 @@ def backbone_tensors(folder, config):
         ):
             raise GgufError(f"Inconsistent GGUF split: {file.name}")
         parts.add(part)
-        if part == count - 1:
-            if [t["name"] for t in items] != [_ENGRAM]:
-                raise GgufError(
-                    "Final GGUF shard is not an Engram-only replacement shard"
-                )
+        if any(t["name"] == _ENGRAM for t in items):
+            if has_engram or len(items) != 1:
+                raise GgufError("Engram table must occupy its own GGUF shard")
+            has_engram = True
         else:
-            if any(t["name"] == _ENGRAM for t in items):
-                raise GgufError("Engram table must occupy its own final GGUF shard")
             tensors.extend(items)
-    missing = set(range(count - 1)) - parts
-    if missing:
+    expected_parts = count if has_engram else count - 1
+    if 0 not in parts or len(parts) != expected_parts:
         raise GgufError(
-            f"Missing required GGUF backbone parts (one-based): {sorted(i + 1 for i in missing)}"
+            f"Missing required GGUF backbone parts: found {len(parts)} of {expected_parts} expected"
         )
     if first.get("general.architecture") != "deepseek41":
         raise GgufError("First GGUF part must declare the deepseek41 architecture")
@@ -312,8 +313,9 @@ def iter_weights(folder, source, raw, mapping, expected_shapes, preserve_mtp):
             value = decode_array(value.view(dtype).reshape(shape), tag)
         else:
             value = mx.array(value.reshape(*shape[:-1], row_bytes(shape[-1], qtype)))
-            if dense_weight(name, qtype, nax=nax):
-                value = dequantize(value, qtype, shape)
+            if itemsize := dense_itemsize(name, qtype, nax=nax):
+                dtype = mx.float32 if itemsize == 4 else mx.bfloat16
+                value = dequantize(value, qtype, shape, dtype)
             else:
                 spec = {
                     name.removesuffix(".weight"): dict(

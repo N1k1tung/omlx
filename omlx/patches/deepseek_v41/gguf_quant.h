@@ -783,6 +783,7 @@ constant uint iq1s_grid_gpu[2048] = {0x00000000, 0x00000002, 0x00000101, 0x00000
 
 struct block_q8_0 { half d; char qs[32]; };
 struct block_q2_K { uchar scales[16]; uchar qs[64]; half d; half dmin; };
+struct block_q3_K { uchar hmask[32]; uchar qs[64]; uchar scales[12]; half d; };
 struct block_q5_K { half d; half dmin; uchar scales[12]; uchar qh[32]; uchar qs[128]; };
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 struct block_iq2_xxs { half d; ushort qs[32]; };
@@ -988,6 +989,21 @@ void dequantize_iq1_s(device const block_iq1_s * xb, short il, thread type4x4 & 
     }
 }
 
+inline uint gguf_u32(const device uchar* p) {
+    const device ushort* s = reinterpret_cast<const device ushort*>(p);
+    return uint(s[0]) | (uint(s[1]) << 16);
+}
+
+inline int gguf_q3_scale(uint lo, uint hi, uint g) {
+    return int(((lo >> (4 * (g / 8))) & 15) | (((hi >> (2 * (g / 4))) & 3) << 4)) - 32;
+}
+
+inline int4 gguf_q3_codes(uint lo, uint hi, uint k) {
+    const uint low = (lo >> (2 * ((k / 32) & 3))) & 0x03030303u;
+    const uint high = (hi >> (k / 32)) & 0x01010101u;
+    return int4(as_type<uchar4>(low | (high << 2))) - 4;
+}
+
 // Contiguous eight-value decode for row dots and simdgroup matrix fragments.
 // Codebook words stay in registers; avoid constructing two 4x4 matrices for
 // every lane/row and reloading their byte-addressed constant pointers.
@@ -1011,6 +1027,18 @@ inline void gguf_decode8(const device uchar* b, uint k, thread float* v,
             v[j] = CODES ? code : d * code - m;
         }
         if constexpr (CODES) { factors[0] = d; factors[1] = -m; }
+    } else if constexpr (QT == 11) {
+        const uint g = k / 16;
+        const device auto* p = reinterpret_cast<const device block_q3_K*>(b);
+        const float d = float(p->d) * gguf_q3_scale(p->scales[g % 8], p->scales[8 + g % 4], g);
+        for (uint j = 0; j < 8; j += 4) {
+            const uint i = k % 32 + j;
+            const uint lo = gguf_u32(p->qs + 32 * (k / 128) + i);
+            const float4 codes = float4(gguf_q3_codes(lo, gguf_u32(p->hmask + i), k));
+            const float4 vals = CODES ? codes : codes * d;
+            for (uint t = 0; t < 4; ++t) v[j + t] = vals[t];
+        }
+        if constexpr (CODES) { factors[0] = d; factors[1] = 0.0f; }
     } else if constexpr (QT == 13) {
         const uint g = k / 32;
         const device uchar* s = b + 4;
@@ -1081,6 +1109,14 @@ inline void gguf_decode8(const device uchar* b, uint k, thread float* v,
     }
 }
 
+inline void dequantize_q3_K(const device block_q3_K* p, short il, thread float4x4& reg) {
+    for (uint j = 0; j < 2; ++j) {
+        float v[8];
+        gguf_decode8<11>(reinterpret_cast<const device uchar*>(p), 16 * il + 8 * j, v);
+        for (uint i = 0; i < 8; ++i) reg[2 * j + i / 4][i % 4] = v[i];
+    }
+}
+
 // Exact block coefficients for tensor matmul: IQ subscales and codes combine
 // into integers <= 1922, exactly representable in FP16. Q2/Q5 have a second
 // plane for their independent minimum; Q6 uses an exact FP16 high/low pair.
@@ -1097,6 +1133,11 @@ inline void gguf_block8(const device uchar* b, uint k, thread float* v,
     if constexpr (QT == 10) {
         mult = float(b[k / 16] & 15); m = -float(b[k / 16] >> 4);
         factors[1] = float(*reinterpret_cast<const device half*>(b + 82));
+    } else if constexpr (QT == 11) {
+        const device auto* p = reinterpret_cast<const device block_q3_K*>(b);
+        const uint g = k / 16;
+        d = float(p->d);
+        mult = gguf_q3_scale(p->scales[g % 8], p->scales[8 + g % 4], g);
     } else if constexpr (QT == 13) {
         const uint g = k / 32;
         const device uchar* s = b + 4;
@@ -1206,17 +1247,21 @@ inline void gguf_mma16(W w, uint row0, X x, uint xs, uint lane, uint ks,
     gguf_mma8<K, KS, NB - 8, QT, BLOCK, BYTES>(w, row0, x + 8 * xs, xs, lane, ks, red, tile1);
 }
 
-struct GGUFQuarter { uint4 a; uint2 b; };
-
-inline uint gguf_u32(const device uchar* p) {
-    const device ushort* s = reinterpret_cast<const device ushort*>(p);
-    return uint(s[0]) | (uint(s[1]) << 16);
-}
+struct GGUFQuarter { uint4 a; uint2 b; uint scales; };
 
 template <int QT>
 inline GGUFQuarter gguf_quarter(const device uchar* p, uint owner) {
-    GGUFQuarter q = {uint4(0), uint2(0)};
-    if constexpr (QT == 16 || QT == 17 || QT == 18) {
+    GGUFQuarter q = {};
+    if constexpr (QT == 11) {
+        // Each lane owns the same four columns of every 16-value group.
+        const device auto* block = reinterpret_cast<const device block_q3_K*>(p);
+        const device uchar* lo = block->qs + 4 * owner;
+        const device uchar* hi = block->hmask + 4 * owner;
+        const device uchar* s = block->scales + owner;
+        q.a = uint4(gguf_u32(lo), gguf_u32(lo + 16), gguf_u32(lo + 32), gguf_u32(lo + 48));
+        q.b = uint2(gguf_u32(hi), gguf_u32(hi + 16));
+        q.scales = uint(s[0]) | (uint(s[4]) << 8) | (uint(s[8]) << 16);
+    } else if constexpr (QT == 16 || QT == 17 || QT == 18) {
         const device uchar* a = p + 2 + owner * 16;
         q.a = uint4(gguf_u32(a), gguf_u32(a + 4), gguf_u32(a + 8), gguf_u32(a + 12));
         if constexpr (QT == 17) q.b.x = *reinterpret_cast<const device ushort*>(p + 66 + 2 * owner);
@@ -1234,6 +1279,13 @@ inline GGUFQuarter gguf_quarter(const device uchar* p, uint owner) {
 
 template <int QT>
 inline half4 gguf_quarter_coeff4(thread const GGUFQuarter& q, uint k, uint lane) {
+    if constexpr (QT == 11) {
+        const uint g = k / 16;
+        const uint src = (lane & ~9u) | (g & 1) | ((g & 2) << 2);
+        const uint s = simd_shuffle(q.scales, src);
+        const int scale = gguf_q3_scale(s >> (8 * ((g / 4) & 1)), s >> 16, g);
+        return half4(gguf_q3_codes(q.a[2 * (k / 128) + (g & 1)], q.b[g & 1], k) * scale);
+    }
     const uint owner = k / 64;
     const uint src = (lane & ~9u) | (owner & 1) | ((owner & 2) << 2);
     const uint sub = (k / 8) % 4;

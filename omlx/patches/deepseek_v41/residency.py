@@ -129,28 +129,23 @@ def _estimate(model_path, signature):
             from .gguf import (
                 FORMATS,
                 backbone_tensors,
-                dense_weight,
+                dense_itemsize,
                 dual_weight,
                 supplementary,
                 target_name,
             )
 
             nax = is_nax_available()
-            base = sum(
-                (
-                    prod(t["shape"]) * 2
-                    if t["qtype"] in FORMATS
-                    and dense_weight(target_name(t["name"]), t["qtype"], nax=nax)
-                    else t["size"]
-                )
-                + (
-                    prod(t["shape"]) * 2
-                    if t["qtype"] in FORMATS
-                    and dual_weight(target_name(t["name"]), t["qtype"], nax=nax)
-                    else 0
-                )
-                for t in backbone_tensors(gguf["path"], ModelConfig.from_dict(config))
-            )
+            for t in backbone_tensors(gguf["path"], ModelConfig.from_dict(config)):
+                qtype = t["qtype"]
+                if qtype not in FORMATS:
+                    base += t["size"]
+                    continue
+                name = target_name(t["name"])
+                itemsize = dense_itemsize(name, qtype, nax=nax)
+                base += prod(t["shape"]) * itemsize if itemsize else t["size"]
+                if dual_weight(name, qtype, nax=nax):
+                    base += prod(t["shape"]) * 2
             # Charge all original draft stages conservatively: MTP can be
             # enabled at load time without regenerating this reference folder.
             base += sum(

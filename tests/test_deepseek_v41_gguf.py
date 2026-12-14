@@ -29,12 +29,13 @@ from omlx.patches.deepseek_v41.gguf_quant import (
 from omlx.patches.deepseek_v41.head import project_logits
 from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
-# Recorded independently with llama.cpp gguf-py CPU dequantize + NumPy dot.
+# Recorded independently with llama.cpp CPU dequantization and NumPy dot.
 # Each seed exercises every block's grid/sign/scale bytes, two expert choices,
 # two blocks per row and tail output rows. No upstream checkout is needed.
 _EXPECTED = {
     8: [[1.1008341, -34.3133774, 29.1364708], [-5.4555197, -11.1512699, -2.8665476]],
     10: [[-3.2740026, 0.9873986, 3.904026], [-9.4498959, 1.3240428, -0.8963728]],
+    11: [[-9.346023, -9.934576, 12.803335], [5.645996, -4.3506904, -11.5786]],
     13: [
         [-90.5944824, -260.4677429, -1.8368226],
         [126.7198334, 22.7707634, 159.5210266],
@@ -51,11 +52,14 @@ _EXPECTED = {
 }
 
 
+_SCALE_OFFSET = {10: 80, 11: 108, 14: 208}
+
+
 def packed(qtype, shape, seed):
     block, size, _ = FORMATS[qtype]
     rng = np.random.default_rng(seed)
     data = rng.integers(0, 256, (*shape[:-1], shape[-1] // block, size), np.uint8)
-    offset = {10: 80, 14: 208}.get(qtype, 0)
+    offset = _SCALE_OFFSET.get(qtype, 0)
     data[..., offset : offset + 2] = np.array([0.01], "<f2").view(np.uint8)
     if qtype in (10, 13):
         offset = 82 if qtype == 10 else 2
@@ -131,9 +135,11 @@ def part(path, number, count, total, tensors, config):
     return file
 
 
-@pytest.mark.parametrize("preserve_mtp", [False, True])
-def test_load_without_final_shard_retains_original_engram(
-    tmp_path, monkeypatch, preserve_mtp
+@pytest.mark.parametrize(
+    "preserve_mtp,atomic", [(False, False), (True, False), (True, True)]
+)
+def test_load_without_engram_shard_retains_original_engram(
+    tmp_path, monkeypatch, preserve_mtp, atomic
 ):
     from test_deepseek_v41 import write_checkpoint
 
@@ -186,7 +192,7 @@ def test_load_without_final_shard_retains_original_engram(
     wo_a_shape = reference.language_model.layers[0].attn.wo_a.weight.shape
     head_name = "language_model.head.weight"
     head_shape = reference.language_model.head.weight.shape
-    tensors, expected_packed = [], {}
+    tensors, expected_packed, expected_hc = [], {}, {}
     for name, value in tree_flatten(reference.parameters()):
         if (
             not name.startswith("language_model.")
@@ -204,9 +210,15 @@ def test_load_without_final_shard_retains_original_engram(
         qtype = 0
         raw = np.asarray(value.astype(mx.float32))
         if ".experts.w" in name:
-            qtype = {"w1": 16, "w2": 22, "w3": 19}[name.split(".")[-2]]
+            qtype = (
+                11 if atomic else {"w1": 16, "w2": 22, "w3": 19}[name.split(".")[-2]]
+            )
             raw, _ = packed(qtype, value.shape, len(tensors))
             expected_packed[name] = raw
+        elif atomic and name.endswith((".hc_attn_fn", ".hc_ffn_fn")):
+            qtype = 8
+            raw, _ = packed(qtype, value.shape, len(tensors))
+            expected_hc[name] = raw
         elif name == wo_a_name:
             qtype = 8
             wo_a_raw, _ = packed(qtype, value.shape, len(tensors))
@@ -221,8 +233,14 @@ def test_load_without_final_shard_retains_original_engram(
             expected_packed[name] = raw
         tensors.append((ggname, value.shape, qtype, raw.tobytes()))
     count = len(tensors) + 1
-    part(folder, 0, 3, count, [], reference.config)
-    weights = part(folder, 1, 3, count, tensors, reference.config)
+    parts = 4 if atomic else 3
+    part(folder, 0, parts, count, [], reference.config)
+    if atomic:
+        part(folder, 1, parts, count, tensors[:1], reference.config)
+    weights = part(
+        folder, 3 if atomic else 1, parts, count,
+        tensors[1:] if atomic else tensors, reference.config,
+    )
     assert len(backbone_tensors(folder, reference.config)) == len(tensors)
     from omlx.model_discovery import _register_model, estimate_model_size
     from omlx.patches.deepseek_v41.residency import deepseek_v41_residency_estimate
@@ -235,6 +253,10 @@ def test_load_without_final_shard_retains_original_engram(
     )
     table_bytes = reference.language_model.layers[0].engram.embed.weight.nbytes
     expected_bytes = sum(len(t[3]) for t in tensors) + extra_bytes + table_bytes
+    expected_bytes += sum(
+        v.nbytes - expected_hc[k].nbytes
+        for k, v in tree_flatten(reference.parameters()) if k in expected_hc
+    )
     expected_bytes += 2 * (np.prod(wo_a_shape) + np.prod(head_shape))
     if not is_nax_available():
         expected_bytes -= wo_a_raw.nbytes + head_raw.nbytes
@@ -250,9 +272,15 @@ def test_load_without_final_shard_retains_original_engram(
     # The engine relies on the construction flag, without a preserve_mtp override.
     model, _ = load(dest)
     try:
+        actual = dict(tree_flatten(model.parameters()))
+        for name, raw in expected_hc.items():
+            value = actual[name]
+            assert value.dtype == mx.float32
+            np.testing.assert_array_equal(
+                value, dequantize(mx.array(raw), 8, value.shape, mx.float32)
+            )
         for name, raw in expected_packed.items():
-            value = dict(tree_flatten(model.parameters()))[name]
-            np.testing.assert_array_equal(value, raw)
+            np.testing.assert_array_equal(actual[name], raw)
         embed = model.language_model.embed
         shape = reference.language_model.embed.weight.shape
         tokens = mx.array([[shape[0] - 1, 0, 3], [3, 0, 3]])
@@ -288,7 +316,6 @@ def test_load_without_final_shard_retains_original_engram(
         assert ("mtp" in model.language_model) == preserve_mtp
         assert model.language_model._omlx_dspark_decode_enabled == preserve_mtp
         if preserve_mtp:
-            actual = dict(tree_flatten(model.parameters()))
             for name, value in tree_flatten(reference.parameters()):
                 if name.startswith(
                     ("vision.", "aligner.", "image_", "language_model.mtp.")
@@ -302,11 +329,11 @@ def test_load_without_final_shard_retains_original_engram(
         model.close()
         reference.close()
     assert (source / "model.safetensors").read_bytes() == before
-    # Present final Engram part is ignored, with no payload read.
+    # Present Engram part is ignored, with no payload read.
     final = part(
         folder,
         2,
-        3,
+        parts,
         count,
         [("per_layer_token_embd.weight", (144, 32), 13, b"")],
         reference.config,
@@ -364,7 +391,7 @@ def test_packed_nax_gather_matches_float64_dot(
     raw, rng = packed(qtype, (4, n, width), 9100 + qtype)
     block, size, _ = FORMATS[qtype]
     blocks = raw.reshape(4, n, width // block, size)
-    offset = {10: 80, 14: 208}.get(qtype, 0)
+    offset = _SCALE_OFFSET.get(qtype, 0)
     scales = rng.choice(np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1])
     blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
     p = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width)
@@ -396,7 +423,7 @@ def test_packed_nax_gather_matches_float64_dot(
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-@pytest.mark.parametrize("qtype,width", [(16, 5120), (22, 2304)])
+@pytest.mark.parametrize("qtype,width", [(11, 2304), (16, 5120), (22, 2304)])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_packed_nax_register_wide_and_swizzled_tails(qtype, width, dtype):
     # Fifteen route tiles cross the eight-tile group, with M/N tails and
@@ -427,7 +454,7 @@ def test_packed_nax_dense_without_weight_materialization(
     raw, rng = packed(qtype, (35, width), 11200 + qtype)
     block, size, _ = FORMATS[qtype]
     blocks = raw.reshape(35, width // block, size)
-    offset = {10: 80, 14: 208}.get(qtype, 0)
+    offset = _SCALE_OFFSET.get(qtype, 0)
     scales = rng.choice(np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1])
     blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
     p = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width)
@@ -511,7 +538,7 @@ def gguf_module(module, qtype, seed):
     )
     raw, _ = packed(qtype, shape, seed)
     blocks = raw.reshape(*shape[:-1], shape[-1] // FORMATS[qtype][0], FORMATS[qtype][1])
-    offset = {10: 80, 14: 208}.get(qtype, 0)
+    offset = _SCALE_OFFSET.get(qtype, 0)
     blocks[..., offset : offset + 2] = np.array([0.0002], "<f2").view(np.uint8)
     if qtype in (10, 13):
         offset = 82 if qtype == 10 else 2
@@ -520,7 +547,14 @@ def gguf_module(module, qtype, seed):
 
 
 @pytest.mark.parametrize(
-    "formats", [(19, 19, 10, 8), (16, 16, 17, 8), (22, 22, 18, 13)]
+    "formats",
+    [
+        (19, 19, 10, 8),
+        (16, 16, 17, 8),
+        (22, 22, 18, 13),
+        (17, 17, 11, 13),
+        (11, 11, 11, 8),
+    ],
 )
 @pytest.mark.parametrize("rows", [1, 6, 16])
 def test_gguf_fused_moe_keeps_unquantized_activations(formats, rows):
