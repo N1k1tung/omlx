@@ -48,7 +48,9 @@ _EXPECTED = {
     17: [[6.7956161, -0.8044491, -0.6864071], [17.9276123, 9.4605827, -16.1722946]],
     18: [[28.2220955, 49.6144447, 1.2364564], [32.4849396, 48.3264542, 26.399353]],
     19: [[0.9451886, 1.4143728, 0.4916597], [0.6244406, -0.0008309, 0.2853332]],
+    21: [[2.5878944, 20.45953, 56.571457], [22.785629, -42.006622, -29.829567]],
     22: [[4.7803683, 11.6624737, -5.4103909], [-0.5960388, -6.1177526, 11.5483284]],
+    39: [[-27.314114, 91.025528, 47.9016], [39.825958, -1.7631798, 95.927216]],
 }
 
 
@@ -59,8 +61,11 @@ def packed(qtype, shape, seed):
     block, size, _ = FORMATS[qtype]
     rng = np.random.default_rng(seed)
     data = rng.integers(0, 256, (*shape[:-1], shape[-1] // block, size), np.uint8)
-    offset = _SCALE_OFFSET.get(qtype, 0)
-    data[..., offset : offset + 2] = np.array([0.01], "<f2").view(np.uint8)
+    if qtype == 39:
+        data[..., 0] = 127
+    else:
+        offset = _SCALE_OFFSET.get(qtype, 0)
+        data[..., offset : offset + 2] = np.array([0.01], "<f2").view(np.uint8)
     if qtype in (10, 13):
         offset = 82 if qtype == 10 else 2
         data[..., offset : offset + 2] = np.array([0.003], "<f2").view(np.uint8)
@@ -136,11 +141,17 @@ def part(path, number, count, total, tensors, config):
 
 
 @pytest.mark.parametrize(
-    "preserve_mtp,atomic,head_qtype",
-    [(False, False, 14), (True, False, 14), (True, True, 14), (True, True, 13)],
+    "preserve_mtp,atomic,head_qtype,expert_qtype",
+    [
+        (False, False, 14, 22),
+        (True, False, 14, 22),
+        (True, True, 14, 11),
+        (True, True, 13, 21),
+        (True, True, 14, 39),
+    ],
 )
 def test_load_without_engram_shard_retains_original_engram(
-    tmp_path, monkeypatch, preserve_mtp, atomic, head_qtype
+    tmp_path, monkeypatch, preserve_mtp, atomic, head_qtype, expert_qtype
 ):
     from test_deepseek_v41 import write_checkpoint
 
@@ -212,7 +223,9 @@ def test_load_without_engram_shard_retains_original_engram(
         raw = np.asarray(value.astype(mx.float32))
         if ".experts.w" in name:
             qtype = (
-                11 if atomic else {"w1": 16, "w2": 22, "w3": 19}[name.split(".")[-2]]
+                expert_qtype
+                if atomic
+                else {"w1": 16, "w2": expert_qtype, "w3": 19}[name.split(".")[-2]]
             )
             raw, _ = packed(qtype, value.shape, len(tensors))
             expected_packed[name] = raw
@@ -393,9 +406,16 @@ def test_packed_nax_gather_matches_float64_dot(
     raw, rng = packed(qtype, (4, n, width), 9100 + qtype)
     block, size, _ = FORMATS[qtype]
     blocks = raw.reshape(4, n, width // block, size)
-    offset = _SCALE_OFFSET.get(qtype, 0)
-    scales = rng.choice(np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1])
-    blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
+    if qtype == 39:
+        blocks[..., 0] = rng.choice(
+            np.array([118, 125, 130, 134], np.uint8), blocks.shape[:-1]
+        )
+    else:
+        offset = _SCALE_OFFSET.get(qtype, 0)
+        scales = rng.choice(
+            np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1]
+        )
+        blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
     p = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width)
     ids = np.repeat(np.arange(4, dtype=np.int32), counts)
     # A strided input also checks the caller's contiguous gather contract.
@@ -456,9 +476,16 @@ def test_packed_nax_dense_without_weight_materialization(
     raw, rng = packed(qtype, (35, width), 11200 + qtype)
     block, size, _ = FORMATS[qtype]
     blocks = raw.reshape(35, width // block, size)
-    offset = _SCALE_OFFSET.get(qtype, 0)
-    scales = rng.choice(np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1])
-    blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
+    if qtype == 39:
+        blocks[..., 0] = rng.choice(
+            np.array([118, 125, 130, 134], np.uint8), blocks.shape[:-1]
+        )
+    else:
+        offset = _SCALE_OFFSET.get(qtype, 0)
+        scales = rng.choice(
+            np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1]
+        )
+        blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
     p = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width)
     dense = np.asarray(dequantize(p.weight, qtype, (35, width), mx.float32)).astype(
         np.float64
@@ -540,8 +567,13 @@ def gguf_module(module, qtype, seed):
     )
     raw, _ = packed(qtype, shape, seed)
     blocks = raw.reshape(*shape[:-1], shape[-1] // FORMATS[qtype][0], FORMATS[qtype][1])
-    offset = _SCALE_OFFSET.get(qtype, 0)
-    blocks[..., offset : offset + 2] = np.array([0.0002], "<f2").view(np.uint8)
+    if qtype == 39:
+        blocks[..., 0] = 118
+    elif qtype == 21:
+        blocks[..., 0:2] = np.array([0.00005], "<f2").view(np.uint8)
+    else:
+        offset = _SCALE_OFFSET.get(qtype, 0)
+        blocks[..., offset : offset + 2] = np.array([0.0002], "<f2").view(np.uint8)
     if qtype in (10, 13):
         offset = 82 if qtype == 10 else 2
         blocks[..., offset : offset + 2] = np.array([0.00003], "<f2").view(np.uint8)
@@ -556,6 +588,8 @@ def gguf_module(module, qtype, seed):
         (22, 22, 18, 13),
         (17, 17, 11, 13),
         (11, 11, 11, 8),
+        (16, 16, 21, 8),
+        (16, 16, 39, 8),
     ],
 )
 @pytest.mark.parametrize("rows", [1, 6, 16])
