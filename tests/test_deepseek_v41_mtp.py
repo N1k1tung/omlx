@@ -8,6 +8,7 @@ import pytest
 from test_deepseek_v41 import load_reference_weights, tiny
 
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 
 
 def mtp_config(**kwargs):
@@ -468,3 +469,14 @@ def test_forward_spec_two_rows_match_each_row():
         for actual, expected in zip(together[1][row], alone[1][0]):
             np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
         np.testing.assert_allclose(together[2][row], alone[2][0], atol=2e-5, rtol=2e-4)
+
+
+def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
+    cut = ConfidenceCut(0.8, 5)
+    assert cut.reads
+    assert cut.choose([0.99, 0.98, 0.97, 0.96, 0.95]) == 5
+    assert cut.choose([0.95, 0.9, 0.9, 0.99, 0.99]) == 2
+    assert cut.choose([0.5, 0.99, 0.99]) == 1
+    assert cut.choose([1.0] * 9) == 5
+    conf = [0.93, 0.91, 0.88, 0.97]
+    assert len({ConfidenceCut(0.8, 5).choose(conf) for _ in range(8)}) == 1

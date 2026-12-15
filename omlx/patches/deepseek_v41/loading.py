@@ -27,6 +27,7 @@ from .dspark import make_stages
 from .encoding import dsml_token
 from .gguf_quant import GGUFEmbedding, GGUFProjection, dequantize, row_bytes
 from .model import Model
+from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
 from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
@@ -207,7 +208,9 @@ def load(
     if ced_prefill:
         if config.ced_layout_supported():
             config.ced_prefill = True
-            logger.info("DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.window_size)
+            logger.info(
+                "DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.ced_tail()
+            )
         else:
             config.ced_prefill = False
             logger.warning(
@@ -315,8 +318,6 @@ def load(
         }
 
         if moe_expert_offload_resident_fraction is not None:
-            from .moe_offload import ExpertOffloadPlan, OffloadedExpert
-
             offload = ExpertOffloadPlan(
                 path,
                 raw,
@@ -330,8 +331,8 @@ def load(
             model._moe_offload_slots = []
             for layer_id, layer in enumerate(model.language_model.layers):
                 prefix = f"language_model.layers.{layer_id}.ffn.experts"
-                layer.ffn.experts = OffloadedExpert(layer.ffn.experts, offload, prefix)
-                model._moe_offload_slots.append(layer.ffn.experts.slots)
+                layer.ffn.experts, slots = offload.bind(layer.ffn.experts, prefix)
+                model._moe_offload_slots.append(slots)
             logger.info(
                 "DeepSeek V4.1 MoE offload: %d/%d experts resident per layer "
                 "(%.2f GiB -> %.2f GiB expert weights)%s",
@@ -531,7 +532,7 @@ def load(
                     )
         if has_trellis:
             install_trellis(model)
-        expected = {name for name, _ in tree_flatten(model.parameters())}
+        expected = {name for name, _ in tree_flatten(model.parameters())} - offload_keys
         scope_keys = {key for key in mapping if in_scope(key)}
         if (
             seen != expected
