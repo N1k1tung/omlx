@@ -226,7 +226,7 @@ def _nax_register_kernel(qt, rows, gathered=True):
     """Decode integer coefficients in SIMD registers and apply base scales in FP32."""
     _, size, name = FORMATS[qt]
     mm, sm, cols = (16, 16, 64) if rows == 32 else (32, 64, 128)
-    scale = {11: 1.0, 18: 0.25}.get(qt, 0.125)
+    scale = {11: 1.0, 18: 0.25, 21: 1.0}.get(qt, 0.125)
     # Group row tiles on grid x to reuse activations across output columns.
     swizzled = gathered and rows == 64
     tile = (
@@ -266,7 +266,7 @@ def _nax_register_kernel(qt, rows, gathered=True):
             _Pragma("clang loop unroll(full)")
             for (uint h=0;h<{mm // 4};++h) {{
                 const uint row=min({m * mm}+sc.y+(h&1)*8+(h/4)*16,nr-1);
-                const auto v=*reinterpret_cast<const device vec<O,4>*>(x+size_t(start+m0+row)*K+base+kk+sc.x+((h/2)&1)*16);
+                const auto v=*reinterpret_cast<const device vec<O,4>*>(x+size_t(start+m0+row)*K+{"base+sc.x" if qt == 39 else "base+kk+sc.x"}+((h/2)&1)*16);
                 _Pragma("clang loop unroll(full)")
                 for(uint j=0;j<4;++j) a[h*4+j]=v[j];
             }}
@@ -279,23 +279,53 @@ def _nax_register_kernel(qt, rows, gathered=True):
         f"if ({m * mm}+xy[1]<nr && n0+xy[0]<N) out[size_t(start+m0+{m * mm}+xy[1])*N+n0+xy[0]]=O(t{m}[i]);"
         for m in range(sm // mm)
     )
-    return mx.fast.metal_kernel(
-        name=f"v41_gguf_register_{name}_{rows}_{int(gathered)}",
-        input_names=["x", "w", "meta", "count"],
-        output_names=["out"],
-        header=NAX_TILE_HEADER + header(),
-        source=select
-        + f"""
-        const uint sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-        const uint m0=(sg/({cols}/32))*{sm}, n0=({column})*{cols}+(sg%({cols}/32))*32;
-        if(m0>=valid || n0>=N) return;
-        const uint nr=min({sm}u,valid-m0);
-        const short2 sc=omlx_nax::BaseNAXFrag::get_coord();
-        constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor({mm},32,32,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<desc,execution_simdgroup> op;
-        auto a=op.template get_left_input_cooperative_tensor<O,half,float>();
-        auto b=op.template get_right_input_cooperative_tensor<O,half,float>();
-        {totals}
+    if qt == 39:
+        loop = f"""
+        threadgroup float ds[{cols}];
+        int nidx[{mm}];
+        _Pragma("clang loop unroll(full)")
+        for(uint i=0;i<{mm};++i) {{
+            const auto xy=t0.get_multidimensional_index(i);
+            nidx[i]=n0+xy[0]<N ? int(xy[0]) : -1;
+        }}
+        for(uint base=0;base<K;base+=32) {{
+            for(uint z=thread_index_in_threadgroup;z<{cols};z+=128)
+                ds[z]=({column})*{cols}+z<N
+                    ? gguf_e8m0_half(w[((size_t(expert)*N+({column})*{cols}+z)*(K/32)+base/32)*{size}])
+                    : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            GGUFQuarter packed = {{}};
+            _Pragma("clang loop unroll(full)")
+            for(uint q=0;q<4;++q) {{
+                const uint n=n0+sc.y+(q&1)*8+(q>>1)*16;
+                if(n<N) {{
+                    const size_t at=((size_t(expert)*N+n)*(K/32)+base/32)*{size};
+                    const device uchar* p=w+at+1+sc.x;
+                    packed.a[q]=uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+                    packed.scales |= uint(w[at]) << (8*q);
+                }}
+            }}
+            _Pragma("clang loop unroll(full)")
+            for(uint q=0;q<8;++q) {{
+                const uint word=packed.a[q&3], sh=(q/4)*4;
+                _Pragma("clang loop unroll(full)")
+                for(uint j=0;j<4;++j)
+                    b[q*4+j]=half(kvalues_mxfp4[(word >> (8*j + sh)) & 15]);
+            }}
+            {parts}
+            {run}
+            _Pragma("clang loop unroll(full)")
+            for(uint i=0;i<{mm};++i) {{
+                const int idx=nidx[i];
+                if(idx<0) continue;
+                const float d=ds[(sg%{cols // 32})*32+idx];
+                {accumulate}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        """
+    else:
+        loop = f"""
         for(uint base=0;base<K;base+=256) {{
             GGUFQuarter packed[4];
             _Pragma("clang loop unroll(full)")
@@ -326,6 +356,25 @@ def _nax_register_kernel(qt, rows, gathered=True):
                 {accumulate}
             }}
         }}
+        """
+    return mx.fast.metal_kernel(
+        name=f"v41_gguf_register_{name}_{rows}_{int(gathered)}",
+        input_names=["x", "w", "meta", "count"],
+        output_names=["out"],
+        header=NAX_TILE_HEADER + header(),
+        source=select
+        + f"""
+        const uint sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+        const uint m0=(sg/({cols}/32))*{sm}, n0=({column})*{cols}+(sg%({cols}/32))*32;
+        if(m0>=valid || n0>=N) return;
+        const uint nr=min({sm}u,valid-m0);
+        const short2 sc=omlx_nax::BaseNAXFrag::get_coord();
+        constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor({mm},32,32,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc,execution_simdgroup> op;
+        auto a=op.template get_left_input_cooperative_tensor<O,half,float>();
+        auto b=op.template get_right_input_cooperative_tensor<O,half,float>();
+        {totals}
+        {loop}
         _Pragma("clang loop unroll(full)")
         for(uint i=0;i<{mm};++i) {{
             const auto xy=t0.get_multidimensional_index(i);
@@ -526,7 +575,7 @@ class GGUFProjection(nn.Module):
             nax = rows >= 32
             registers = (
                 nax
-                and self.qtype in (11, 16, 17, 18, 19, 22)
+                and self.qtype in (11, 16, 17, 18, 19, 21, 22, 39)
                 and x.dtype in (mx.bfloat16, mx.float16)
             )
             cols = 128 if registers and rows == 64 else 64 if rows == 32 else 32

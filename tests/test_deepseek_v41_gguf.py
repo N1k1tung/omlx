@@ -445,7 +445,9 @@ def test_packed_nax_gather_matches_float64_dot(
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
-@pytest.mark.parametrize("qtype,width", [(11, 2304), (16, 5120), (22, 2304)])
+@pytest.mark.parametrize(
+    "qtype,width", [(11, 2304), (16, 5120), (21, 2304), (22, 2304), (39, 2304)]
+)
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_packed_nax_register_wide_and_swizzled_tails(qtype, width, dtype):
     # Fifteen route tiles cross the eight-tile group, with M/N tails and
@@ -453,6 +455,44 @@ def test_packed_nax_register_wide_and_swizzled_tails(qtype, width, dtype):
     test_packed_nax_gather_matches_float64_dot(
         qtype, dtype, (3, 0, 387, 385), width=width, n=137
     )
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+@pytest.mark.parametrize("qtype", [21, 39])
+def test_packed_nax_32_row_tiles_match_float64_dot(qtype):
+    from omlx.patches.deepseek_v41.gguf_quant import prefill_plan
+
+    width = 512
+    raw, rng = packed(qtype, (8, 35, width), 12300 + qtype)
+    block, size, _ = FORMATS[qtype]
+    blocks = raw.reshape(8, 35, width // block, size)
+    if qtype == 39:
+        blocks[..., 0] = rng.choice(
+            np.array([118, 125, 130, 134], np.uint8), blocks.shape[:-1]
+        )
+    else:
+        offset = _SCALE_OFFSET.get(qtype, 0)
+        scales = rng.choice(
+            np.array([0, -0.007, 0.01, 2**-24], "<f2"), blocks.shape[:-1]
+        )
+        blocks[..., offset : offset + 2] = scales[..., None].view(np.uint8)
+    p = GGUFProjection(mx.array(raw), qtype=qtype, input_dims=width)
+    ids = mx.array(np.repeat(np.arange(8, dtype=np.int32), 25))
+    x = mx.array(rng.normal(size=(len(ids), width)).astype(np.float32)).astype(
+        mx.bfloat16
+    )[:, None]
+    plan = prefill_plan(x, ids, p.num_experts)
+    assert plan[2] == 32
+    actual = p(x, ids, sorted_indices=True, block_plan=plan)
+    dense = np.asarray(dequantize(p.weight, qtype, (8, 35, width), mx.float32)).astype(
+        np.float64
+    )
+    inp = np.asarray(x.astype(mx.float32))[:, 0].astype(np.float64)
+    reference = np.einsum("rk,rnk->rn", inp, dense[np.asarray(ids)])
+    magnitude = np.einsum("rk,rnk->rn", abs(inp), abs(dense[np.asarray(ids)]))
+    tolerance = 8 * 2**-23 * magnitude + 0.5 * 2**-7 * abs(reference)
+    error = abs(np.asarray(actual.astype(mx.float32))[:, 0].astype(np.float64) - reference)
+    assert np.all(error <= tolerance), np.max(error / tolerance)
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")

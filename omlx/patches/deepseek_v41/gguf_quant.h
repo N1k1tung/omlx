@@ -1389,6 +1389,12 @@ inline GGUFQuarter gguf_quarter(const device uchar* p, uint owner) {
         if constexpr (QT == 18) q.b = uint2(gguf_u32(p + 66 + 8 * owner), gguf_u32(p + 70 + 8 * owner));
     } else if constexpr (QT == 19) {
         q.a = uint4(gguf_u32(p + 2 + 8 * owner), gguf_u32(p + 6 + 8 * owner), gguf_u32(p + 34 + 4 * owner), 0);
+    } else if constexpr (QT == 21) {
+        const device uchar* qs = p + 2 + 16 * owner;
+        const device uchar* sg = p + 74 + 8 * owner;
+        q.a = uint4(gguf_u32(qs), gguf_u32(qs + 4), gguf_u32(qs + 8), gguf_u32(qs + 12));
+        q.b = uint2(gguf_u32(sg), gguf_u32(sg + 4));
+        q.scales = uint(p[66 + 2 * owner]) | (uint(p[66 + 2 * owner + 1]) << 8) | (uint(p[106 + owner]) << 16);
     } else { // IQ2_S: eight indices, eight signs, two high bytes and two scale bytes.
         q.a = uint4(gguf_u32(p + 2 + 8 * owner), gguf_u32(p + 6 + 8 * owner),
                     gguf_u32(p + 34 + 8 * owner), gguf_u32(p + 38 + 8 * owner));
@@ -1438,6 +1444,17 @@ inline half4 gguf_quarter_coeff4(thread const GGUFQuarter& q, uint k, uint lane)
         for (uint j = 0; j < 4; ++j)
             v[j] = half((8 * (int((grid >> (8 * j + (k & 4))) & 15) - 1) + ((h & 32768) ? -1 : 1)) * int(2 * ((h >> 12) & 7) + 1));
         return v;
+    } else if constexpr (QT == 21) {
+        const uint j = k % 64, ib = j / 32, l = (j % 32) / 8;
+        const uint word = simd_shuffle(q.a[j / 16], src);
+        const uint byte = (word >> (8 * ((j / 4) & 3))) & 255;
+        const uint sw = simd_shuffle(q.b[ib], src);
+        signs = (sw >> (8 * ((j / 8) & 3))) & 255;
+        const uint sc = simd_shuffle(q.scales, src);
+        const uint qh = (sc >> (8 * ib)) & 255;
+        mult = 1 + 2 * (((sc >> 16) >> (4 * ib)) & 15);
+        const uint idx = byte | ((qh << ((j & 4) ? (7 - 2 * l) : (8 - 2 * l))) & 256);
+        grid4 = iq3s_grid[idx];
     } else {
         const uint word = simd_shuffle((k & 32) ? q.a.y : q.a.x, src);
         const uint sw = simd_shuffle((k & 32) ? q.a.w : q.a.z, src);
