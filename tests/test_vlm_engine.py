@@ -10,12 +10,14 @@ Tests cover:
 - Engine stop safety (close() exception guard)
 """
 
+import asyncio
 import base64
 import gc
 import importlib
 import io
 import json
 import weakref
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +34,7 @@ from transformers import PreTrainedTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
+from omlx.model_settings import ModelSettings
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.gemma4_audio import apply_gemma4_audio_patch
 from omlx.patches.mlx_vlm_glm5_next_compat import (
@@ -299,6 +302,26 @@ class TestVLMToolForwarding:
             cached_tokens=0,
             first_token_at=None,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    async def test_prepared_text_prompt_does_not_wait_for_the_engine_thread(self):
+        executor = ThreadPoolExecutor(max_workers=1)
+        busy = threading.Event()
+        executor.submit(busy.wait)
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        engine._engine = SimpleNamespace(_mlx_executor=executor)
+        prepared = vlm_module._VLMPreparedPrompt("hi", [1, 2])
+        try:
+            inputs = await asyncio.wait_for(
+                engine._chat_inputs([], None, {"_prepared_prompt": prepared}), 5
+            )
+        finally:
+            busy.set()
+            executor.shutdown(wait=False)
+        assert inputs[0] == [1, 2]
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(
@@ -895,6 +918,17 @@ class TestInjectToolCalling:
 
         assert tokenizer.tool_parser.__module__ == "mlx_vlm.tools.parsers.qwen3_coder"
 
+    def test_mistral_tool_name_keeps_hyphens(self):
+        engine = _make_engine()
+        tokenizer = MockVLMTokenizer(
+            chat_template="[TOOL_CALLS]", vocab={"[TOOL_CALLS]": 9}
+        )
+
+        engine._inject_tool_calling(tokenizer)
+
+        call = tokenizer.tool_parser('stock-data__load_skill[ARGS]{"name": "x"}')
+        assert call == {"name": "stock-data__load_skill", "arguments": {"name": "x"}}
+
     def test_skips_when_no_chat_template(self):
         """No chat template → no injection."""
         engine = _make_engine()
@@ -1265,6 +1299,22 @@ class TestApplyOcrPrompt:
 
         custom = self._make_image_messages("Table Recognition:")
         assert engine._apply_ocr_prompt(custom) == custom
+
+    def test_nemotron_parse_default_prompt_and_ocr_membership(self):
+        engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
+        assert engine.is_ocr_model is True
+
+        injected = engine._apply_ocr_prompt(self._make_image_messages(""))
+        assert injected[0]["content"][0]["text"].startswith(
+            "</s><s><predict_bbox><predict_classes><output_markdown>"
+        )
+
+    def test_nemotron_parse_repetition_context_default(self):
+        engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
+        assert engine._repetition_context_size({}) == 0
+        assert engine._repetition_context_size({"repetition_context_size": 64}) == 64
+        other = _make_loaded_engine(model_type="glm_ocr")
+        assert other._repetition_context_size({}) is None
 
     @pytest.mark.parametrize(
         "sparse, expected",
@@ -1870,17 +1920,30 @@ class TestPrepareVisionInputs:
         mock_prepare.assert_called_once()
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @pytest.mark.parametrize(
+        "model_type, image_token, slot, literal",
+        [
+            (
+                "qwen3_vl",
+                "<|image_pad|>",
+                "<|vision_start|><|image_pad|><|vision_end|>",
+                "<|image_pad|>",
+            ),
+            ("locateanything", "<IMG_CONTEXT>", "<image-1>", "<image-2>"),
+        ],
+    )
     @patch("mlx_vlm.utils.prepare_inputs")
-    def test_literal_image_token_in_text_leaves_one_placeholder(self, mock_prepare):
-        engine = self._setup_engine_for_vision(model_type="qwen3_vl")
-        engine._processor.image_token = "<|image_pad|>"
+    def test_literal_image_token_in_text_leaves_one_placeholder(
+        self, mock_prepare, model_type, image_token, slot, literal
+    ):
+        engine = self._setup_engine_for_vision(model_type=model_type)
+        engine._processor.image_token = image_token
         engine._literal_media_pattern = vlm_module._literal_media_token_pattern(
-            engine._processor, engine._tokenizer, "qwen3_vl"
+            engine._processor, engine._tokenizer, model_type
         )
         engine._processor.apply_chat_template.side_effect = (
             lambda messages, **kwargs: "".join(
-                part.get("text", "<|vision_start|><|image_pad|><|vision_end|>")
-                for part in messages[0]["content"]
+                part.get("text", slot) for part in messages[0]["content"]
             )
         )
         mock_prepare.return_value = {
@@ -1892,7 +1955,7 @@ class TestPrepareVisionInputs:
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": "data:,"}},
-                    {"type": "text", "text": "What does <|image_pad|> mean?"},
+                    {"type": "text", "text": f"What does {literal} mean?"},
                 ],
             }
         ]
@@ -1900,8 +1963,7 @@ class TestPrepareVisionInputs:
         engine._prepare_vision_inputs(messages, [Image.new("RGB", (4, 4), "red")])
 
         assert mock_prepare.call_args[1]["prompts"] == [
-            "<|vision_start|><|image_pad|><|vision_end|>"
-            "What does <\u200b|image_pad|> mean?"
+            f"{slot}What does <\u200b{literal[1:]} mean?"
         ]
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
@@ -3899,7 +3961,7 @@ async def test_preflight_text_only_image_support(model_type, vision_config, with
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("media", ["images", "audio"])
-@pytest.mark.parametrize("model_type", ["flint", "minicpm5_moe"])
+@pytest.mark.parametrize("model_type", ["flint", "kolibri1", "minicpm5_moe"])
 def test_text_only_model_rejects_media_input(media, model_type):
     engine = _make_loaded_engine(model_type=model_type)
 
@@ -3907,6 +3969,20 @@ def test_text_only_model_rejects_media_input(media, model_type):
         engine._prepare_vision_inputs(
             [{"role": "user", "content": "hello"}],
             **{"images": [], media: [object()]},
+        )
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+@pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+@pytest.mark.parametrize("video", [False, True])
+def test_without_vision_encoder_rejects_media(family, video):
+    engine = _make_loaded_engine(model_type=family)
+
+    with pytest.raises(InvalidRequestError, match="without a vision encoder"):
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "hello"}],
+            images=[] if video else [object()],
+            videos=["clip.mp4"] if video else None,
         )
 
 
@@ -4063,6 +4139,27 @@ class TestNativeVideo:
         video.fps = 1.0
         assert identity != engine._video_cache_identity(["a" * 64])
 
+    def test_glimmer_cache_tracks_frame_budget_and_normalization(self):
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        keys = set()
+        for options in ({}, {"max_video_frame_tokens": 256}, {"image_mean": [0.4] * 3}):
+            video = vlm_module.GlimmerVideoProcessor(options)
+            engine._processor = SimpleNamespace(video_processor=video)
+            keys.add(engine._video_cache_identity(["a" * 64]))
+        assert len(keys) == 3
+
+    def test_glimmer_video_in_context_budget(self):
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = [1, 2]
+        engine = _make_loaded_engine(model_type="muse_glimmer", tokenizer=tokenizer)
+        engine._native_video = True
+        engine._processor.video_processor = vlm_module.GlimmerVideoProcessor({})
+        engine._apply_chat_template = MagicMock(return_value="prompt")
+        messages = [{"role": "user", "content": [_video_part(), _video_part()]}]
+        with patch("omlx.engine.vlm.estimate_native_video_tokens", return_value=500):
+            prepared = engine.prepare_chat_prompt(messages)
+        assert len(prepared.token_ids) + prepared.image_tokens == 1002
+
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     def test_video_cache_ranges_start_at_each_clip(self):
         engine = self._engine()
@@ -4164,3 +4261,48 @@ class TestNativeVideo:
         assert estimate.call_count == 2
         kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
         assert kwargs["num_prompt_tokens"] == 1002
+
+
+class TestVLMBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self, tmp_path):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "hy_v4_flash"}))
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="hy_v4_flash"),
+            layers=[],
+            named_modules=lambda: [],
+        )
+        processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(encode=lambda text: [1, 2])
+        )
+        core = SimpleNamespace(
+            engine=SimpleNamespace(start=AsyncMock(), scheduler=MagicMock())
+        )
+        engine = vlm_module.VLMBatchedEngine(
+            model_name=str(tmp_path),
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        with (
+            patch("mlx_vlm.utils.load", return_value=(model, processor)),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=None,
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.patches.sdpa256_attention.apply_sdpa256_attention_patch"),
+            patch(
+                "omlx.patches.qwen35_fa256_attention.apply_qwen35_fa256_attention_patch"
+            ),
+            patch("omlx.engine_core.AsyncEngineCore", return_value=core),
+            patch("omlx.engine.vlm.VLMModelAdapter", return_value=model),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch("omlx.engine.vlm.specprefill_draft", side_effect=InterruptedError),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()

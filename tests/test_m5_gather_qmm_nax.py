@@ -522,6 +522,15 @@ def test_failed_self_test_falls_back(installed, monkeypatch):
 
 
 @needs_nax
+def test_split_mxfp4_epilogues_match_their_unfused_results():
+    key = (mx.bfloat16, "mxfp4", 4, 32, P(SEG, 64, 64, 0, 0), True, True)
+    situ = key + (nax._EPI_SITU, (1.5, 2.0))
+    assert nax._self_test_act(situ) is True
+    assert nax._self_test_act_map(situ + ("map",)) is True
+    assert nax._self_test_rounded(key + (nax._EPI_ROUNDED, 10.0)) is True
+
+
+@needs_nax
 @pytest.mark.parametrize("plan", _PLANS, ids=_plan_id)
 def test_self_test_passes_for_supported_instantiations(plan):
     for key in [

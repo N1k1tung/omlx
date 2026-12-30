@@ -51,7 +51,8 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import AdapterSwitch, apply_adapter, apply_adapter_set
+from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -59,10 +60,11 @@ from ..model_settings import (
     ane_prefill_fraction,
     ced_prefill_on,
     is_qwen4_exp_model_type,
+    oq_a8_model_supported,
     specprefill_draft,
 )
 from ..models.vlm import VLMModelAdapter
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
@@ -73,10 +75,13 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+from ..patches.mistral_large5 import a8 as mistral_large5_a8
+from ..patches.mistral_large5 import loading as mistral_large5_loading
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
+from ..patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -96,6 +101,7 @@ from ..utils.image import (
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
+    GlimmerVideoProcessor,
     attach_native_video_processor,
     estimate_native_video_tokens,
     expand_video_parts,
@@ -158,6 +164,7 @@ OCR_MODEL_TYPES = {
     "dots_ocr",
     "glm_ocr",
     "paddleocr_vl",
+    "nemotron_parse_v3_5",
 }
 
 # OCR model types and their default markdown conversion prompts.
@@ -172,6 +179,10 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
     "paddleocr_vl": "OCR:",
+    "nemotron_parse_v3_5": (
+        "</s><s><predict_bbox><predict_classes><output_markdown>"
+        "<predict_text_in_pic>"
+    ),
 }
 # Unlimited-OCR-2 (DASH decoder) defaults to this prompt for any page count.
 UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
@@ -192,6 +203,7 @@ VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
 _TEXT_ONLY_MODEL_NAMES = {
     "flint": "Flint",
+    "kolibri1": "Kolibri-1",
     "ernie5_5_moe": "ERNIE 5.5",
     "minicpm5_moe": "MiniCPM5 MoE",
 }
@@ -200,7 +212,12 @@ MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
 # mlx-vlm's Gemma4Processor.apply_chat_template renders the messages again. It
 # moves audio markers to the last user turn and prints list system content.
-TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {"gemma4", "gemma4_unified", "diffusion_gemma"}
+TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {
+    "gemma4",
+    "gemma4_unified",
+    "diffusion_gemma",
+    "mistral_large5",
+}
 
 DIFFUSION_PREFILL_STEP_SIZE = 2048
 
@@ -231,6 +248,13 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "paddleocr_vl": {
         "temperature": 0.0,
         "max_tokens": 8192,
+    },
+    "nemotron_parse_v3_5": {
+        # mlx-lm: repetition_context_size 0 slices the whole token history.
+        "temperature": 0.0,
+        "repetition_penalty": 1.1,
+        "repetition_context_size": 0,
+        "max_tokens": 8744,
     },
 }
 
@@ -417,16 +441,40 @@ def _apply_qwen4_moe_reasoning_mode(
         template_kwargs["reasoning_effort"] = mapped
 
 
+_MISTRAL_LARGE5_EFFORT_ALIASES: dict[str, str] = {
+    "off": "low",
+    "none": "low",
+    "minimal": "low",
+    "moderate": "high",
+    "medium": "high",
+    "xhigh": "max",
+    "maximum": "max",
+    "ultra": "max",
+}
+
+
+def _apply_mistral_large5_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    effort = template_kwargs.get("reasoning_effort")
+    if model_type != "mistral_large5" or not isinstance(effort, str):
+        return
+    mapped = _MISTRAL_LARGE5_EFFORT_ALIASES.get(effort.strip().lower())
+    if mapped is not None:
+        template_kwargs["reasoning_effort"] = mapped
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
 ) -> None:
-    """Translate oMLX thinking switches into model-specific template kwargs."""
     _apply_minimax_m3_thinking_mode(model_type, template_kwargs)
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
     _apply_qwen4_moe_reasoning_mode(model_type, template_kwargs)
+    _apply_mistral_large5_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):
@@ -509,11 +557,6 @@ def _patch_video_processor_bug():
        ProcessorMixin which passes ``video_processor`` as a kwarg. HF's
        own ProcessorMixin.__init__ rejects unexpected kwargs, so it is
        patched to silently drop ``video_processor``.
-
-    mlx-vlm's Qwen3-Omni processor needs its video processor: the modality
-    entry is restored while that processor initializes, because
-    ProcessorMixin derives its attribute list from the mapping. Other
-    processors still drop it.
     """
     global _video_processor_patched
     if _video_processor_patched:
@@ -544,7 +587,10 @@ def _patch_video_processor_bug():
             if video is None and "video_processor" in params:
                 index = params.index("video_processor")
                 video = args[index] if index < len(args) else None
-            keeps_video = type(self).__name__ == "Qwen3OmniMoeProcessor"
+            keeps_video = type(self).__name__ in (
+                "Qwen3OmniMoeProcessor",
+                "EmbeddingGemma2Processor",
+            )
             if keeps_video and video is not None and video_entry is not None:
                 mapping["video_processor"] = video_entry
                 try:
@@ -1428,8 +1474,12 @@ _QWEN_VISION_MODELS = {
     "mimo_v2_flash",
 } | QWEN4_EXP_MODEL_TYPES
 
+_PER_IMAGE_VISION_MODELS = _QWEN_VISION_MODELS | {"muse_glimmer"}
+
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
+_GRID_VISION_MODELS = _PER_IMAGE_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
+
+_MISTRAL_VISION_MODELS = {"mistral3", "mistral_large5", "pixtral"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -1476,6 +1526,17 @@ def _grid_image_token_starts(
         starts.append(start)
         offset += count
     return starts
+
+
+def _mistral_image_token_starts(
+    token_ids: list[int], image_token_id: int, break_token_id: int
+) -> list[int]:
+    image_row = (image_token_id, break_token_id)
+    return [
+        i
+        for i, (previous, token) in enumerate(itertools.pairwise(token_ids), 1)
+        if token == image_token_id and previous not in image_row
+    ]
 
 
 def _splice_media_token_ids(
@@ -1722,6 +1783,7 @@ def _audio_feature_cache_key_ranges(
     input_features_mask: Any,
     audio_token_id: int | None,
     image_ranges: list[tuple[int, str]],
+    feature_lens: list[list[int]] | None = None,
 ) -> list[tuple[int, str]]:
     """Extend image cache boundaries with cumulative audio-clip identities.
 
@@ -1752,6 +1814,8 @@ def _audio_feature_cache_key_ranges(
             position += 1
 
     audio_hash = hashlib.sha256()
+    if feature_lens is not None:
+        audio_hash.update(str(feature_lens).encode())
     audio_events = []
     if features.ndim >= 2 and len(runs) == features.shape[0]:
         for i, start in enumerate(runs):
@@ -1846,7 +1910,10 @@ def _literal_media_token_pattern(
             tokens.add(token)
     if not tokens:
         return None
-    return re.compile("|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
+    patterns = [re.escape(token) for token in sorted(tokens, key=len, reverse=True)]
+    if model_type == "locateanything":
+        patterns.append(r"<image-\d+>")
+    return re.compile("|".join(patterns))
 
 
 def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
@@ -1884,6 +1951,7 @@ class VLMBatchedEngine(BaseEngine):
         enable_thinking: bool | None = None,
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
+        lora_adapters: list[str | None] | None = None,
     ):
         self._model_name = model_name
         self._trust_remote_code = trust_remote_code
@@ -1892,6 +1960,10 @@ class VLMBatchedEngine(BaseEngine):
         self._enable_thinking = enable_thinking
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
+        self.lora_adapters = lora_adapters
+        self.lora_default: str | None = None
+        self._lora_switch: AdapterSwitch | None = None
+        self.lora_errors: dict[str, str] = {}
 
         self._vlm_model = None
         self._processor = None
@@ -2036,6 +2108,14 @@ class VLMBatchedEngine(BaseEngine):
     def is_ocr_model(self) -> bool:
         return (self.model_type or "") in OCR_MODEL_TYPES
 
+    def _repetition_context_size(self, kwargs: Dict[str, Any]) -> Optional[int]:
+        value = kwargs.get("repetition_context_size")
+        if value is not None:
+            return value
+        return OCR_MODEL_GENERATION_DEFAULTS.get(self.model_type or "", {}).get(
+            "repetition_context_size"
+        )
+
     @property
     def is_diffusion_model(self) -> bool:
         return getattr(self, "_diffusion_family", None) == "block"
@@ -2091,7 +2171,7 @@ class VLMBatchedEngine(BaseEngine):
             elif method == "homebrew":
                 logger.info(
                     "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
+                    "Reinstall with: brew reinstall jundot/omlx/omlx --with-grammar"
                 )
             else:
                 logger.info(
@@ -2260,12 +2340,24 @@ class VLMBatchedEngine(BaseEngine):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                        pack_head=True,
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
                         self._model_name,
                         lazy=getattr(
                             self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                        trust_remote_code=self._trust_remote_code,
+                    )
+                if model_type == "mistral_large5":
+                    return mistral_large5_loading.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                        load_vision=not bool(
+                            getattr(self._model_settings, "skip_vision_encoder", False)
                         ),
                         trust_remote_code=self._trust_remote_code,
                     )
@@ -2310,6 +2402,16 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
+                    if model_type == "muse_glimmer":
+                        from ..patches.muse_glimmer_loading import (
+                            is_text_only_export,
+                            load_text_only,
+                        )
+
+                        if getattr(
+                            self._model_settings, "skip_vision_encoder", False
+                        ) or is_text_only_export(self._model_name):
+                            return load_text_only(self._model_name, **load_kwargs)
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,
@@ -2457,7 +2559,21 @@ class VLMBatchedEngine(BaseEngine):
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
+        if self.lora_adapters:
+            self._lora_switch, self.lora_errors = await loop.run_in_executor(
+                get_mlx_executor(),
+                apply_adapter_set,
+                self._vlm_model,
+                self.lora_adapters,
+            )
+            logger.info(
+                "LoRA adapters %s: %d projections",
+                self.lora_adapters,
+                len(self._lora_switch),
+            )
+            for path, reason in self.lora_errors.items():
+                logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
+        elif lora_path:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
             )
@@ -2494,7 +2610,6 @@ class VLMBatchedEngine(BaseEngine):
         # class hooks are installed later, outside the other Qwen class patches.
         ane_count = 0
         requested_ane_sequence_length = 2048
-        # A8 and ANE prefill read affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
         ane_on = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
         if ane_on and oqh:
@@ -2667,12 +2782,11 @@ class VLMBatchedEngine(BaseEngine):
         # Initialize vision feature cache
         vision_ssd_dir = None
         if not self.is_diffusion_model:
-            if self._scheduler_config and getattr(
-                self._scheduler_config, "paged_ssd_cache_dir", None
+            ssd_cache_dir = getattr(self._scheduler_config, "paged_ssd_cache_dir", None)
+            if ssd_cache_dir and not getattr(
+                self._scheduler_config, "hot_cache_only", False
             ):
-                vision_ssd_dir = (
-                    Path(self._scheduler_config.paged_ssd_cache_dir) / "vision_features"
-                )
+                vision_ssd_dir = Path(ssd_cache_dir) / "vision_features"
             self._vision_cache = VisionFeatureSSDCache(
                 cache_dir=vision_ssd_dir,
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
@@ -2742,6 +2856,18 @@ class VLMBatchedEngine(BaseEngine):
         )
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
 
+        packs_own_kv = (
+            self.model_type == "mistral_large5"
+            and getattr(self._model_settings, "turboquant_kv_enabled", False)
+            and self._model_settings.turboquant_kv_scheme == "affine8"
+        )
+        if packs_own_kv:
+            self._vlm_model.language_model.configure_kv_affine8(True)
+            logger.info(
+                "KV cache compression enabled for Mistral Large 5: "
+                "sparse-attention K/V cached as 8-bit rows"
+            )
+
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,
@@ -2773,6 +2899,7 @@ class VLMBatchedEngine(BaseEngine):
             scheduler._prefill_helper_retry = self._prefill_helper.retry_if_offline
             self.configure_prefill_helper(self._model_settings)
 
+        scheduler._lora_switch = self._lora_switch
         # TurboQuant KV cache
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
@@ -2790,7 +2917,7 @@ class VLMBatchedEngine(BaseEngine):
                     "composite latent/indexer cache; using the native cache layout"
                 )
                 tq_enabled = False
-            if tq_enabled:
+            if tq_enabled and not packs_own_kv:
                 from ..patches.turboquant_attention import (
                     apply_turboquant_attention_patch,
                 )
@@ -2969,8 +3096,14 @@ class VLMBatchedEngine(BaseEngine):
         # the patch itself falls through for anything it cannot route.
         # DeepSeek V4.1 applies the setting in its own loader.
         a8_on = a8_prefill_on(self._model_settings)
-        if a8_on and oqh:
-            logger.warning("A8 prefill does not read oQh weights; it stays off")
+        if a8_on and not oq_a8_model_supported(self.model_type):
+            logger.warning(
+                "A8 prefill is not supported for model type '%s'; it stays off",
+                self.model_type,
+            )
+            a8_on = False
+        elif a8_on and not reads_a8(self._model_name, self.model_type):
+            logger.warning("A8 prefill does not read this oQh build; it stays off")
             a8_on = False
         if a8_on and self.model_type in MINIMAX_M3_MODEL_TYPES:
             tagged = minimax_a8.tag(
@@ -2979,6 +3112,13 @@ class VLMBatchedEngine(BaseEngine):
             )
             if tagged:
                 logger.info("MiniMax A8 prefill on %d modules", tagged)
+        elif a8_on and self.model_type == "mistral_large5":
+            tagged = mistral_large5_a8.tag(
+                self._vlm_model,
+                int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),
+            )
+            if tagged:
+                logger.info("Mistral Large 5 A8 prefill on %d modules", tagged)
         elif a8_on and self.model_type != "deepseek_v41":
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
@@ -3112,11 +3252,15 @@ class VLMBatchedEngine(BaseEngine):
         """Return the model a DFlash drafter binds to, ready for captures.
 
         Language models without speculative rollback (Muse Glimmer) gain
-        layer captures and rollback here, before the drafter binds.
+        layer captures and rollback here, before the drafter binds. Their
+        batch caches roll back per row, so several requests draft together.
         """
         language_model = self._vlm_model.language_model
         if not hasattr(language_model, "rollback_speculative_cache"):
             drafter_target.apply(language_model)
+        if getattr(language_model, "_omlx_drafter_target", False):
+            apply_qwen35_deferred_realign_patch()
+            language_model._omlx_drafter_single_row = False
         return self._vlm_model
 
     def set_dflash_drafter(self, drafter: Any) -> None:
@@ -3200,6 +3344,7 @@ class VLMBatchedEngine(BaseEngine):
             none_attrs=(
                 "_engine",
                 "_vlm_model",
+                "_lora_switch",
                 "_processor",
                 "_adapter",
                 "_tokenizer",
@@ -3229,14 +3374,6 @@ class VLMBatchedEngine(BaseEngine):
             raise asyncio.CancelledError
 
     def _inject_tool_calling(self, tokenizer) -> None:
-        """Inject tool calling attributes into VLM tokenizer.
-
-        mlx-vlm's TokenizerWrapper lacks tool calling support (has_tool_calling,
-        tool_parser, etc). We prefer mlx_vlm.tools.parsers which is a superset of
-        mlx_lm's — it recognises additional markers such as Gemma4's <|tool_call>
-        and loads the correct per-model parser.  Falls back to mlx_lm if the
-        mlx_vlm.tools.parsers package is not present.
-        """
         chat_template = getattr(tokenizer, "chat_template", None)
         if not chat_template:
             return
@@ -3257,7 +3394,6 @@ class VLMBatchedEngine(BaseEngine):
             logger.info("VLM tool calling enabled: parser=minimax_m3")
             return
 
-        # Prefer mlx_vlm.tools.parsers (superset; knows about Gemma4 etc.)
         try:
             from mlx_vlm.tools.registry import (
                 _infer_tool_parser,
@@ -3270,7 +3406,11 @@ class VLMBatchedEngine(BaseEngine):
             if tool_parser_type is None:
                 return
             try:
-                tool_module = load_tool_module(tool_parser_type)
+                # mlx-vlm: its mistral parser cuts tool names at the last hyphen.
+                if tool_parser_type == "mistral":
+                    tool_module = importlib.import_module("mlx_lm.tool_parsers.mistral")
+                else:
+                    tool_module = load_tool_module(tool_parser_type)
             except ImportError:
                 logger.warning(f"VLM tool parser module not found: {tool_parser_type}")
                 return
@@ -3467,6 +3607,8 @@ class VLMBatchedEngine(BaseEngine):
             str(getattr(processor, name, None))
             for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels")
         )
+        if isinstance(processor, GlimmerVideoProcessor):
+            sampling += ":glimmer:" + processor.cache_key
         return hashlib.sha256(
             f"video:{sampling}:{','.join(video_hashes)}".encode()
         ).hexdigest()
@@ -3638,7 +3780,7 @@ class VLMBatchedEngine(BaseEngine):
                 )
             ):
                 formatted_messages.append(msg)
-            elif model_type == "glm5_next" and (
+            elif model_type in {"glm5_next", "mistral_large5"} and (
                 msg_num_images > 0 or msg_num_audios > 0
             ):
                 # mlx-vlm does not register GLM-5 in MODEL_CONFIG. Preserve
@@ -3744,6 +3886,8 @@ class VLMBatchedEngine(BaseEngine):
                 formatted_messages.append(
                     {"role": role, "content": "".join(mimo_content)}
                 )
+            elif model_type == "mistral_large5":
+                formatted_messages.append(msg)
             elif msg_num_videos > 0:
                 # Qwen3-VL chat templates render {"type": "video"} as the
                 # vision_start/video_pad/vision_end block the processor expands
@@ -3978,10 +4122,23 @@ class VLMBatchedEngine(BaseEngine):
         """
         model = self._vlm_model
         model_type = self.model_type or ""
+        if model_type == "mistral_large5":
+            image_sizes = extra_model_inputs["image_sizes"]
+            features = list(cached_per_image)
+            for i, cached in enumerate(cached_per_image):
+                if cached is None:
+                    [features[i]] = model.encode_images(
+                        pixel_values[i : i + 1], image_sizes[i : i + 1]
+                    )
+                    self._vision_cache.put(per_hashes[i], self._model_name, features[i])
+            combined = mx.concatenate(features, axis=0)
+            if self._vision_features_match_image_tokens(combined, image_token_count):
+                return combined
+            return None
+
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
-            model_type not in _QWEN_VISION_MODELS
-            or hasattr(model, "encode_image")
+            model_type not in _PER_IMAGE_VISION_MODELS
             or grid_thw is None
             or pixel_values is None
             or not hasattr(pixel_values, "shape")
@@ -4515,13 +4672,16 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
         if (
-            is_qwen4_exp_model_type(model_type)
+            (
+                is_qwen4_exp_model_type(model_type)
+                or model_type in SKIP_VISION_ENCODER_MODEL_TYPES
+            )
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):
             raise InvalidRequestError(
-                "This checkpoint is a text-only conversion and does not support "
-                "image or video input.",
+                "This model is loaded without a vision encoder and does not "
+                "support image or video input.",
                 field="messages",
             )
 
@@ -4576,6 +4736,13 @@ class VLMBatchedEngine(BaseEngine):
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
         inputs = None
+        if videos and model_type == "muse_glimmer":
+            prompt, pixels, grids = self._processor.video_processor.prepare(
+                prompt, [Path(path) for path in videos]
+            )
+            inputs = prepare_inputs(self._processor, prompts=[prompt])
+            inputs["pixel_values_videos"] = mx.array(pixels)
+            inputs["video_grid_thw"] = mx.array(grids)
         if num_audios == 0 and num_videos == 0:
             fast = self._try_build_cached_vision_inputs(prompt, images)
             if fast is not None:
@@ -4637,6 +4804,8 @@ class VLMBatchedEngine(BaseEngine):
                 "boi_token" if model_type == "gemma3" else "image_token",
                 None,
             )
+            if model_type == "locateanything":
+                image_token = "<image-1>"
             texts = [item for item in prompts if isinstance(item, str)]
             if (
                 num_images
@@ -4691,6 +4860,12 @@ class VLMBatchedEngine(BaseEngine):
                         inputs["image_grid_thw"],
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
+                    )
+                elif model_type in _MISTRAL_VISION_MODELS:
+                    image_starts = _mistral_image_token_starts(
+                        token_ids,
+                        self._processor.image_token_id,
+                        self._processor.image_break_token_id,
                     )
                 if image_starts is not None and (
                     len(image_starts) != num_images
@@ -4801,7 +4976,10 @@ class VLMBatchedEngine(BaseEngine):
         # ``input_features``; MiMo's tokenizer produces discrete
         # ``audio_codes``, and Nemotron-3 Nano Omni passes raw waveforms as
         # ``sound_clips``.
-        has_audio = any(
+        # mlx-vlm: MiniCPM-o returns empty ``audio_features`` without audio
+        audio_features = extra_model_inputs.get("audio_features")
+        has_audio_features = audio_features is not None and audio_features.size > 0
+        has_audio = has_audio_features or any(
             key in extra_model_inputs
             for key in ("input_features", "audio_codes", "sound_clips")
         )
@@ -5068,6 +5246,20 @@ class VLMBatchedEngine(BaseEngine):
                 )
                 image_cache_key_start = image_cache_key_ranges[0][0]
                 image_hash = image_cache_key_ranges[-1][1]
+            elif has_audio_features:
+                image_ranges = image_cache_key_ranges
+                if image_hash is not None and not image_ranges:
+                    image_ranges = [(0, image_hash)]
+                image_cache_key_ranges = _audio_feature_cache_key_ranges(
+                    token_ids,
+                    audio_features,
+                    None,
+                    self._processor.tokenizer.audio_start_id,
+                    image_ranges,
+                    extra_model_inputs["audio_feature_lens"],
+                )
+                image_cache_key_start = image_cache_key_ranges[0][0]
+                image_hash = image_cache_key_ranges[-1][1]
 
             return (
                 token_ids,
@@ -5296,7 +5488,7 @@ class VLMBatchedEngine(BaseEngine):
             xtc_probability=kwargs.get("xtc_probability", 0.0),
             xtc_threshold=kwargs.get("xtc_threshold", 0.1),
             repetition_penalty=repetition_penalty,
-            repetition_context_size=kwargs.get("repetition_context_size"),
+            repetition_context_size=self._repetition_context_size(kwargs),
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
             presence_penalty=presence_penalty,
@@ -5329,13 +5521,14 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(output.output_text, self._tokenizer)
 
         return GenerationOutput(
             text=text,
@@ -5422,7 +5615,7 @@ class VLMBatchedEngine(BaseEngine):
             xtc_probability=kwargs.get("xtc_probability", 0.0),
             xtc_threshold=kwargs.get("xtc_threshold", 0.1),
             repetition_penalty=repetition_penalty,
-            repetition_context_size=kwargs.get("repetition_context_size"),
+            repetition_context_size=self._repetition_context_size(kwargs),
             no_repeat_ngram_size=kwargs.get("no_repeat_ngram_size", 0),
             ngram_window=kwargs.get("ngram_window", 0),
             presence_penalty=presence_penalty,
@@ -5454,6 +5647,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
+            adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -5468,7 +5662,7 @@ class VLMBatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = clean_special_tokens(output.output_text, self._tokenizer)
 
                 if output.finished:
                     finished_normally = True
@@ -5521,6 +5715,7 @@ class VLMBatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         """Chat completion with vision support (non-streaming)."""
@@ -5554,7 +5749,6 @@ class VLMBatchedEngine(BaseEngine):
                 cached_tokens=0,
             )
 
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5565,13 +5759,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5599,7 +5787,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=image_hash,
             vlm_cache_key_start=image_cache_key_start,
             vlm_cache_key_ranges=image_cache_key_ranges,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         )
 
@@ -5725,8 +5913,10 @@ class VLMBatchedEngine(BaseEngine):
         )
         num_tokens += image_tokens
         video_tokens = 0
-        if videos:
-            video_processor = getattr(self._processor, "video_processor", None)
+        if videos and isinstance(prepared, _VLMMediaPrompt):
+            video_tokens = prepared.image_tokens
+        elif videos:
+            video_processor = self._processor.video_processor
             video_tokens = sum(
                 estimate_native_video_tokens(uri, video_processor) for uri in videos
             )
@@ -5787,6 +5977,7 @@ class VLMBatchedEngine(BaseEngine):
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
         tools: list[dict] | None = None,
+        parser_tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         """Stream chat completion with vision support."""
@@ -5818,11 +6009,6 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
@@ -5833,13 +6019,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5867,7 +6047,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=image_hash,
             vlm_cache_key_start=image_cache_key_start,
             vlm_cache_key_ranges=image_cache_key_ranges,
-            tools=tools,
+            tools=parser_tools or tools,
             **kwargs,
         ):
             yield output
@@ -5993,6 +6173,18 @@ class VLMBatchedEngine(BaseEngine):
             self._tokenizer,
             image_token,
             f"{request_text}\n{self._tokenizer.chat_template or ''}",
+        )
+
+    async def _chat_inputs(self, messages, tools, kwargs):
+        if isinstance(kwargs.get("_prepared_prompt"), _VLMPreparedPrompt):
+            return self._process_chat_messages(messages, tools, kwargs)
+        # uvicorn: a blocked event loop breaks keep-alive connections (issue #80).
+        return await asyncio.get_running_loop().run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
         )
 
     def _process_chat_messages(
@@ -6400,7 +6592,8 @@ class VLMBatchedEngine(BaseEngine):
                         _parse_block(
                             "".join(block_text),
                             final=finish_reason is not None,
-                        )
+                        ),
+                        tokenizer,
                     )
                     full_text += new_text
                     completion_tokens = int(result_tokens or emitted_tokens)
@@ -6528,7 +6721,7 @@ class VLMBatchedEngine(BaseEngine):
         ``_prepare_vision_inputs`` does, and ``_process_chat_messages`` hands
         the ids to generation. A request with media gets the text-only
         approximation for the preflight and thinking detection, plus the image
-        tokens the context check adds when the processor fixes their count.
+        and video tokens added by the context check.
         """
         # Extract text-only version for token counting through the same media
         # split as the real request, so video parts are not rejected here
@@ -6581,6 +6774,11 @@ class VLMBatchedEngine(BaseEngine):
         image_tokens = _count_image_tokens_real(
             messages, self._processor, images=images, upper_bound=0
         )
+        if videos:
+            image_tokens += sum(
+                estimate_native_video_tokens(uri, self._processor.video_processor)
+                for uri in videos
+            )
         return _VLMMediaPrompt(prompt, token_ids, image_tokens)
 
     async def tokenize_chat(

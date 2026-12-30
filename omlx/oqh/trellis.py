@@ -7,8 +7,9 @@ and the sign bits of its input and output rotations, ``tq_isign``
 ``[K / rot_in, rot_in / 32]`` and ``tq_osign`` ``[N / 128, 4]``, whose last
 axes give the Hadamard blocks. The routed experts of a MoE block
 stack these on a leading expert axis under ``switch_mlp.gate_up_proj`` (gate and
-up rows of each expert as one ``[2I, H]`` matrix, one input sign vector shared
-with the shared expert's gate_up) and ``switch_mlp.down_proj``; the shared
+up rows of each expert as one ``[2I, H]`` matrix, or the ``[I, H]`` input
+projection of non-gated experts, one input sign vector shared with the shared
+expert's gate_up) and ``switch_mlp.down_proj``; the shared
 expert keeps the same two names. The code type, input rotation block and unit
 of every path follow from these shapes. Weight values follow FITQ
 FORMAT.md sections 6-7 (https://github.com/Morrowmake/fitq, CC BY 4.0).
@@ -24,13 +25,15 @@ import numpy as np
 from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
-from ..custom_kernels.trellis import codes, gemm, gemv, moe
+from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
+from ..patches import live_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
     softmax_topk_eligible,
     softmax_topk_rows,
 )
+from ..patches.qwen35_oq_a8 import _config_for, _shape_eligible
 from ..patches.qwen35_verify_qmm import is_row_exact_armed
 from .modules import _EXACT, QMV_MAX_ROWS, _recall, remember
 from .runtime import _KEYS, _exact_forward, _rebase
@@ -77,6 +80,7 @@ class TrellisLinear(_Tensors):
 
     _input_key = None
     _group = None
+    _nax = None
 
     def __init__(self, path: str, weights: dict[str, mx.array]):
         super().__init__(path, weights)
@@ -108,28 +112,73 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        if rows <= gemv.MAX_ROWS or (
-            rows <= QMV_MAX_ROWS
-            and (
-                _EXACT.depth
-                or is_row_exact_armed()
-                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
-            )
-        ):
+        if rows < gemv.MAX_ROWS:
             return self._decoded(x, decode).astype(x.dtype)
+        if rows <= QMV_MAX_ROWS:
+            exact = _EXACT.depth or is_row_exact_armed()
+            if (
+                prefill.nax
+                and rows <= nax_rows.ROWS
+                and not exact
+                and not live_rows.active(rows)
+            ):
+                return self.nax_rows(x)
+            if (
+                rows == gemv.MAX_ROWS
+                or exact
+                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
+            ):
+                return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        if prefill.expands(rows):
+        config = _config_for(self)
+        if config is not None and prefill.takes_a8(rows) and _shape_eligible(x, config):
+            y = prefill.a8(rows, self._rotated(x, flat, prefill.quantize, True))
+        elif prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
-            y = prefill(flat, self._rotated(x, flat, prefill))
+            y = prefill(flat, self._rotated(x, flat, prefill.rotate))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
-    def prefill_nax(self, x: mx.array) -> mx.array:
-        """``x @ W.T`` through the NAX GEMM directly (bit-exact across 1..16 rows)."""
-        _, prefill = self.kernels()
+    def nax_rows(self, x: mx.array) -> mx.array:
+        """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
         flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
-        y = prefill(flat, self._rotated(x, flat, prefill))
+        step = nax_rows.ROWS
+        if self._group is not None:
+            group, index = self._group
+            nax = group.nax()
+            if flat.shape[0] <= step:
+                y = group.nax_output(x, index, flat, self._nax_rotated(x, flat, nax))
+            else:
+                y = mx.concatenate(
+                    [
+                        nax.launch(flat[i : i + step])[index]
+                        for i in range(0, flat.shape[0], step)
+                    ]
+                )
+        else:
+            if self._nax is None:
+                object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
+            if flat.shape[0] <= step:
+                y = self._nax(flat, self._nax_rotated(x, flat, self._nax))
+            else:
+                y = mx.concatenate(
+                    [
+                        self._nax(flat[i : i + step])
+                        for i in range(0, flat.shape[0], step)
+                    ]
+                )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
+    def _nax_rotated(self, x, flat, nax) -> tuple[mx.array, mx.array] | None:
+        key = self._input_key
+        if key is None or nax._fused(flat.shape[0]):
+            return None
+        xd, xsd = _recall(x, key), _recall(x, ~key)
+        if xd is None or xsd is None:
+            xd, xsd = nax.rotate(flat)
+            remember(x, xd, key)
+            remember(x, xsd, ~key)
+        return xd, xsd
 
     def _decoded(self, x, decode) -> mx.array:
         xb = x.astype(mx.bfloat16)
@@ -138,26 +187,38 @@ class TrellisLinear(_Tensors):
         group, index = self._group
         return group.output(x, index, xb)
 
-    def _rotated(self, x, flat, prefill) -> tuple[mx.array, mx.array]:
-        key = self._input_key
-        if key is None:
-            return prefill.rotate(flat)
-        xr, xs = _recall(x, key), _recall(x, ~key)
-        if xr is None or xs is None:
-            xr, xs = prefill.rotate(flat)
-            remember(x, xr, key)
-            remember(x, xs, ~key)
-        return xr, xs
+    def _rotated(self, x, flat, rotate, int8=False) -> tuple[mx.array, ...]:
+        if self._input_key is None:
+            return rotate(flat)
+        key = ~self._input_key if int8 else self._input_key
+        rotated = _recall(x, key)
+        if rotated is None:
+            rotated = rotate(flat)
+            remember(x, rotated, key)
+        return rotated
 
 
 class _Group:
     def __init__(self, launch):
         self.launch, self.x, self.outs = launch, None, None
+        self._nax, self._nax_x, self._nax_outs = None, None, None
 
     def output(self, x: mx.array, index: int, *args) -> mx.array:
         if self.x is not x:
             self.outs, self.x = self.launch(*args), x
         return self.outs[index]
+
+    def nax(self) -> nax_rows.NaxRows:
+        if self._nax is None:
+            self._nax = nax_rows.NaxRows(self.launch)
+        return self._nax
+
+    def nax_output(
+        self, x: mx.array, index: int, flat: mx.array, rotated=None
+    ) -> mx.array:
+        if self._nax_x is not x:
+            self._nax_outs, self._nax_x = self.nax().launch(flat, rotated), x
+        return self._nax_outs[index]
 
 
 class _RowsPart(nn.Module):
@@ -449,6 +510,8 @@ def _activation(experts: nn.Module) -> tuple:
         return ("silu", float(experts._limit))
     if module is None and hasattr(experts, "_gcap"):
         return ("situ", experts._gcap.item(), experts._ucap.item())
+    if module is None and hasattr(experts, "clamp_scale"):
+        return ("relu2", float(experts.clamp_scale))
     if module is None or type(module).__name__ == "SwiGLU":
         return ("silu",)
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
@@ -466,8 +529,9 @@ class TrellisExperts(nn.Module):
     ``(x, indices)`` gives each selected expert's output ``[..., k, hidden]`` like
     ``SwitchGLU``; with ``scores`` and ``weighted_sum`` the score-weighted sum
     ``[..., hidden]``. The activation is the replaced module's: SiLU, SiLU with
-    its clamp ``limit``, or SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
-    gate and up softcaps).
+    its clamp ``limit``, SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
+    gate and up softcaps), or for non-gated ``w1`` / ``w2`` experts with a
+    ``clamp_scale`` the clamped squared ReLU, whose ``gate_up_proj`` holds ``w1``.
     """
 
     def __init__(self, experts: nn.Module, path: str, weights: dict):
@@ -484,6 +548,13 @@ class TrellisExperts(nn.Module):
         self.code = found.pop()
         object.__setattr__(self, "_activation", _activation(experts))
         object.__setattr__(self, "_blocks", {})
+
+    @property
+    def offloaded(self) -> bool:
+        return getattr(self, "cache", None) is not None
+
+    def can_overlap(self, shape, top_k) -> bool:
+        return False
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
         """The expert launcher for ``top_k`` routes per row, built once."""
@@ -677,6 +748,8 @@ def bank(siblings: list[TrellisLinear], path: str) -> TrellisLinear | None:
     tensors[f"{path}.tq_isign"] = first["tq_isign"]
     mx.eval(tensors)
     out = TrellisLinear(path, tensors)
+    if first._input_key is not None:
+        object.__setattr__(out, "_input_key", first._input_key)
     start = 0
     for m in siblings:
         n = m["tq_words"].shape[0]
@@ -686,6 +759,7 @@ def bank(siblings: list[TrellisLinear], path: str) -> TrellisLinear | None:
         mx.eval(m.tq_words, m.tq_rscale, m.tq_osign)
         object.__setattr__(m, "_kernels", None)
         object.__setattr__(m, "_group", None)
+        object.__setattr__(m, "_nax", None)
         start += n
     return out
 
@@ -708,7 +782,13 @@ def install(model: nn.Module) -> int:
         key = next(_KEYS)
         for module in siblings:
             object.__setattr__(module, "_input_key", key)
-        _stack(siblings)
+        if len(siblings) <= 4:
+            by_code: dict[str, list[TrellisLinear]] = {}
+            for module in siblings:
+                by_code.setdefault(module.code, []).append(module)
+            for sub in by_code.values():
+                if len(sub) > 1:
+                    _stack(sub)
     for _, module in model.named_modules():
         if isinstance(module.get("in_proj_qkv"), TrellisLinear):
             _pair_rows(module)

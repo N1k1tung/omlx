@@ -26,7 +26,7 @@ from omlx.patches.deepseek_v41.gguf_quant import (
     dequantize,
     row_bytes,
 )
-from omlx.patches.deepseek_v41.head import project_logits
+from omlx.patches.deepseek_v41.head import GGUFHead, head_logits, project_logits
 from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
 # Recorded independently with llama.cpp CPU dequantization and NumPy dot.
@@ -284,7 +284,7 @@ def test_load_without_engram_shard_retains_original_engram(
     assert lightning_mtp_supported(dest)
     monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", preserve_mtp)
     # The engine relies on the construction flag, without a preserve_mtp override.
-    model, _ = load(dest)
+    model, _ = load(dest, pack_head=True)
     try:
         actual = dict(tree_flatten(model.parameters()))
         for name, raw in expected_hc.items():
@@ -315,6 +315,7 @@ def test_load_without_engram_shard_retains_original_engram(
             head.weight.view(mx.uint16), expected_head.view(mx.uint16)
         )
         if is_nax_available():
+            assert isinstance(head, GGUFHead)
             assert head._packed_head[0] == head_qtype
             np.testing.assert_array_equal(head._packed_head[1], head_raw)
         table = model.language_model.layers[0].engram.embed
@@ -672,7 +673,8 @@ def test_gguf_fused_moe_keeps_unquantized_activations(formats, rows):
         actual.astype(mx.float32), exact.astype(mx.float32), atol=2e-4, rtol=0.015
     )
     for mma, reference in [(None, actual), (False, exact)]:
-        reused = dm.fused_decode_moe_nb(moe, x, c, mma=mma, reuse_routes=True)
+        out, routed, idx, w = dm.decode_moe_parts(moe, x, c, mma=mma, reuse_routes=True)
+        reused = dm.whole_output(out, routed), idx, w
         for value, wanted in zip(reused, (reference, ids, weights)):
             np.testing.assert_array_equal(
                 value.astype(mx.float32), wanted.astype(mx.float32)
@@ -702,7 +704,8 @@ def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype, rows, parts)
             gguf_module(getattr(moe.shared_experts, name), shared_qtype, 71 + qt),
         )
     x = mx.random.normal((rows, c.dim)).astype(mx.bfloat16)
-    out, ids, weights = dm.fused_decode_moe_nb(moe, x, c, reuse_routes=True)
+    out, routed, ids, weights = dm.decode_moe_parts(moe, x, c, reuse_routes=True)
+    out = dm.whole_output(out, routed)
     _, stock_ids, stock_weights = dm.fused_decode_moe_nb(moe, x, c, mma=False)
     np.testing.assert_array_equal(ids, stock_ids)
     np.testing.assert_array_equal(weights, stock_weights)
@@ -776,11 +779,14 @@ def test_gguf_fused_moe_rejects_incompatible_shared_input_and_k_split(inter):
     assert dm.supported(moe, x, c) == (inter % 64 == 0)
 
 
-@pytest.mark.parametrize("batch,rows", [(1, 1), (1, 6), (2, 6)])
+@pytest.mark.parametrize(
+    "batch,rows,wo_a_format",
+    [(1, 1, "gguf"), (1, 6, "gguf"), (2, 6, "gguf"), (1, 6, "mxfp8"), (1, 6, "f32")],
+)
 @pytest.mark.parametrize("ratio", [0, 2])
 @pytest.mark.parametrize("exact", [False, True])
 def test_gguf_fused_block_and_mtp_verify_match_unfused(
-    monkeypatch, batch, rows, ratio, exact
+    monkeypatch, batch, rows, wo_a_format, ratio, exact
 ):
     from test_deepseek_v41_fused_decode import build
 
@@ -798,8 +804,13 @@ def test_gguf_fused_block_and_mtp_verify_match_unfused(
     for n in ("wq_a", "wkv", "wq_b", "wo_b"):
         setattr(blk.attn, n, gguf_module(getattr(blk.attn, n), 8, 11))
     wo_a = blk.attn.wo_a.weight
-    raw, _ = packed(8, wo_a.shape, 107)
-    blk.attn.wo_a = GGUFProjection(mx.array(raw), qtype=8, input_dims=wo_a.shape[-1], dense=True)
+    if wo_a_format == "mxfp8":
+        assert decode_fused._woa_mxfp8(blk.attn) is not None
+    elif wo_a_format == "f32":
+        blk.attn.wo_a.weight = wo_a.astype(mx.float32)
+    else:
+        raw, _ = packed(8, wo_a.shape, 107)
+        blk.attn.wo_a = GGUFProjection(mx.array(raw), qtype=8, input_dims=wo_a.shape[-1], dense=True)
     for n, qt in zip(("w1", "w3", "w2"), (19, 16, 22)):
         setattr(
             blk.ffn.experts, n, gguf_module(getattr(blk.ffn.experts, n), qt, 71 + qt)
@@ -1048,6 +1059,22 @@ def test_gguf_attention_matrix_precision_and_row_consistency(qtype, dtype, monke
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
 @pytest.mark.parametrize("qtype", [8, 13, 14])
+def test_gguf_paired_norm_sums(qtype):
+    pair = [
+        GGUFProjection(mx.array(packed(qtype, (n, 512), n)[0]), qtype=qtype, input_dims=512)
+        for n in (64, 32)
+    ]
+    x = mx.random.normal((6, 512), dtype=mx.bfloat16, key=mx.random.key(42))
+    a, b, sa, sb = df.DN.gemv_pair_nax(x, *pair, sums=True)
+    for proj, y, sums in zip(pair, (a, b), (sa, sb)):
+        single, _ = df.DN.gemv_pair_nax(x, proj)
+        assert mx.array_equal(y, single).item()
+        expected = mx.sum(single.astype(mx.float32).reshape(6, -1, 32) ** 2, axis=-1)
+        np.testing.assert_allclose(sums, expected, rtol=1e-6)
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+@pytest.mark.parametrize("qtype", [8, 13, 14])
 def test_gguf_attention_pair_nax_precision_and_row_consistency(qtype, monkeypatch):
     from omlx.patches.deepseek_v41 import decode_fused as df
 
@@ -1230,13 +1257,10 @@ def test_gguf_dense_copy_stays_out_of_parameters_and_matches_packed():
 def test_gguf_packed_head_matches_stock_logits(qtype):
     shape = (4096, 1280)
     raw, rng = packed(qtype, shape, 20504)
-    projection = nn.Linear(shape[1], shape[0], bias=False)
-    packed_weight = mx.array(raw)
-    projection.weight = dequantize(packed_weight, qtype, shape)
-    object.__setattr__(projection, "_packed_head", (qtype, packed_weight))
+    projection = GGUFHead(mx.array(raw), qtype, shape)
     x = mx.array(rng.standard_normal((1, 17, shape[1]), dtype=np.float32), mx.bfloat16)
     for rows in (1, 6, 16, 17):
-        actual = project_logits(x[:, :rows], projection)
+        actual = head_logits(projection, x[:, :rows])
         expected = project_logits(x[:, :rows], projection.weight)
         np.testing.assert_array_equal(actual.view(mx.uint32), expected.view(mx.uint32))
 
@@ -1260,8 +1284,6 @@ def test_gguf_grouped_wo_a_preserves_bf16_coefficients_and_row_order(qtype):
 
 
 def test_gguf_swiglu_fusion_matches_the_fp32_reference():
-    import mlx.nn as nn
-
     from omlx.patches.deepseek_v41.activation import swiglu_activation
 
     gate = mx.random.normal((513, 1, 96), key=mx.random.key(8)).astype(mx.bfloat16)

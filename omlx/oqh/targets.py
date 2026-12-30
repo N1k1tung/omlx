@@ -124,6 +124,41 @@ _ERNIE5_5_ROLES = {
     "ffn.switch_mlp.up_proj": "post",
     "ffn.switch_mlp.down_proj": "own",
 }
+_LFM3_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.o_proj": "own",
+    "conv.in_proj": "in",
+    "conv.out_proj": "own",
+    "feed_forward.w1": "post",
+    "feed_forward.w3": "post",
+    "feed_forward.w2": "own",
+}
+_MISTRAL_LARGE5_ROLES = {
+    "self_attn.wqkv_gate": "in",
+    "self_attn.qkv_proj": "in",
+    "self_attn.o_proj": "own",
+    "self_attn.indexer.wq_b": "own",
+    "mlp.w1": "post",
+    "mlp.w2": "own",
+    "mlp.shared_experts.w1": "post",
+    "mlp.shared_experts.w2": "own",
+    "mlp.routed_expert_down_proj": "shortcut",
+    "mlp.routed_expert_up_proj": "own",
+    "mlp.switch_mlp.w1": "own",
+    "mlp.switch_mlp.w2": "own",
+}
+_MUSE_GLIMMER_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.gate_proj": "in",
+    "self_attn.o_proj": "own",
+    "mlp.gate_proj": "post",
+    "mlp.up_proj": "post",
+    "mlp.down_proj": "own",
+}
 
 
 def _split(path: str):
@@ -145,6 +180,7 @@ class Scheme:
     # kernels of the other families read row scales only.
     group_scales: bool = False
     interleaved_gate_up: bool = False
+    gated_experts: bool = True
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -190,6 +226,13 @@ _SCHEMES = {
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
     "inkling2_loop": INKLING2,
+    "lfm3": Scheme(_LFM3_ROLES, tensor_parallel=False, group_scales=True),
+    "mistral_large5": Scheme(
+        _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=3.5, gated_experts=False
+    ),
+    "muse_glimmer": Scheme(
+        _MUSE_GLIMMER_ROLES, tensor_parallel=False, group_scales=True
+    ),
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,
     "qwen4_exp": QWEN4_EXP,
@@ -333,6 +376,7 @@ _SHARED_EXPERTS = re.compile(
     r"^(?P<pre>.+\.shared_experts)\.(?:(?:gate|up|down)_proj|w[123])$"
 )
 _DENSE_PAIR = re.compile(r"^(?P<pre>.+\.(?:mlp|ffn))\.(?P<proj>gate|up)_proj$")
+_FEED_FORWARD_PAIR = re.compile(r"^(?P<pre>.+\.feed_forward)\.w[13]$")
 
 
 def _numel(shape) -> int:
@@ -360,24 +404,21 @@ def expert_projection(path: str) -> tuple[str, str] | None:
     return None if m is None else (m["pre"], _PROJ[m["proj"]])
 
 
-def whole_units(paths) -> set[str]:
+def whole_units(paths, gated: bool = True) -> set[str]:
     """The paths left once expert units with a projection missing are dropped.
 
-    Format version 2 stores an expert stack's gate and up as one tensor next to
-    its down projection, so a routed or shared expert is a target whole or not
-    at all. A ``shared_expert`` runs in one launch with its block's routed
-    experts, so it is a target only with them.
+    Format version 2 stores an expert stack's gate and up (a non-gated expert's
+    ``w1``) as one tensor next to its down projection, so a routed or shared
+    expert is a target whole or not at all. A ``shared_expert`` runs in one
+    launch with its block's routed experts, so it is a target only with them.
     """
     found: dict[str, set] = {}
     for path in paths:
         m = _ROUTED_UNIT.match(path) or _SHARED_UNIT.match(path)
         if m:
             found.setdefault(m["pre"], set()).add(_PROJ[m["proj"]])
-    whole = {
-        pre
-        for pre, kinds in found.items()
-        if kinds in ({"gate", "up", "down"}, {"gate_up", "down"})
-    }
+    units = ({"gate", "up", "down"}, {"gate_up", "down"}) if gated else ({"gate", "down"},)
+    whole = {pre for pre, kinds in found.items() if kinds in units}
     whole -= {
         pre
         for pre in whole
@@ -417,7 +458,7 @@ def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
         gate_up = tuple(members[by["gate_up"]])
     else:
         gate = tuple(members[by["gate"]])
-        gate_up = (*gate[:-2], 2 * gate[-2], gate[-1])
+        gate_up = (*gate[:-2], (2 if "up" in by else 1) * gate[-2], gate[-1])
     base = m["pre"]
     routed = _ROUTED_UNIT.match(paths[0]) is not None
     return [
@@ -432,6 +473,7 @@ def _unit_of(path: str) -> str:
         (_SHARED_UNIT, ""),
         (_SHARED_EXPERTS, ""),
         (_DENSE_PAIR, ".gate_up"),
+        (_FEED_FORWARD_PAIR, ".gate_up"),
     ):
         m = rx.match(path)
         if m:
@@ -444,7 +486,7 @@ def _trellis_group(path: str) -> str:
         return "routed"
     if ".shared_expert" in path:
         return "shared"
-    if re.search(r"\.(?:mlp|ffn)\.", path):
+    if re.search(r"\.(?:mlp|ffn|feed_forward)\.", path):
         return "mlp"
     return "attn"
 

@@ -189,7 +189,7 @@
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
-                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
+                cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, cache_compression: false, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
@@ -205,6 +205,7 @@
                     openclaw_model: null,
                     hermes_model: null,
                     pi_model: null,
+                    omp_model: null,
                     vibe_model: null,
                     dsh_model: null,
                     openclaw_tools_profile: 'full',
@@ -231,6 +232,7 @@
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
                     splash_strict_thinking: false,
+                    splash_exact_cached_states: false,
                     transformers_engine_enabled: false,
                     latest_transformers_enabled: false,
                 },
@@ -308,6 +310,7 @@
             moeOffloadFitUrl: null,
             modelSettings: {
                 model_alias: '',
+                additional_aliases: [],
                 model_type_override: '',
                 max_context_window: null,
                 max_tokens: null,
@@ -351,6 +354,8 @@
                 trust_remote_code: false,
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
+                embedding_query_prompt: '',
+                embedding_document_prompt: '',
             },
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
@@ -395,6 +400,7 @@
             refreshingPresets: false,
             activeProfileName: null,     // currently-active profile for the form
             profilesDrift: false,        // true if form values differ from active profile
+            profileDraft: null,
             _applySeq: 0,               // monotonic counter for apply race guard
             profileError: '',
             showNewProfileForm: false,
@@ -461,6 +467,8 @@
             // Server connectivity info (from /admin/api/server-info)
             serverAliases: [],
             selectedAlias: '',
+            installMethod: '',
+            naxKernelsMissing: false,
 
             // Server-restart state machine (driven by Settings > Server > Restart).
             // status transitions: idle → restarting → waiting → idle (success)
@@ -590,6 +598,7 @@
             hfModelDetail: null,
             hfModelDetailLoading: false,
             hfDetailTab: 'card',
+            modelDetailController: null,
             // File name -> picked for download, for the detail modal's Files tab.
             hfSelectedFiles: {},
 
@@ -609,8 +618,7 @@
 
             // ModelScope Downloader state
             downloaderSource: 'hf',
-            msAvailable: false,
-            msInitialized: false,
+            msAvailable: null,
             msRepoId: '',
             msToken: '',
             msDownloading: false,
@@ -967,9 +975,7 @@
                     if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
                         loads.push(this.validateUploadToken());
                     }
-                    if (this.msInitialized && this.msAvailable) {
-                        loads.push(this.loadMSTasks());
-                    }
+                    loads.push(this.msAvailable ? this.loadMSTasks() : this.initMsDownloader());
                     await Promise.all(loads);
                     const hasActive = this.hfTasks.some(t =>
                         t.status === 'pending' || t.status === 'downloading');
@@ -1548,6 +1554,7 @@
                                 this.globalSettings.cache.hot_cache_max_size
                             ),
                             initial_cache_blocks: this.globalSettings.cache.initial_cache_blocks,
+                            cache_compression: this.globalSettings.cache.cache_compression,
                             hot_cache_only: this.globalSettings.cache.hot_cache_only,
                             hot_cache_write_through: this.globalSettings.cache.hot_cache_write_through,
                             ane_compile_cache: this.globalSettings.cache.ane_compile_cache,
@@ -1822,6 +1829,10 @@
                     if (k === 'enable_thinking' && this.selectedModel?.thinking_forced) continue;
                     if (k === 'chat_template_kwargs' || k === 'forced_ct_kwargs') continue;  // handle below
                     if (isDiffusion && this.isDiffusionUnsupportedProfileField(k)) continue;
+                    if (k === 'lora_adapter') {
+                        out.lora_adapter = ms.lora_adapter || null;
+                        continue;
+                    }
                     // A hidden A8 toggle stays unset rather than saved.
                     if (k.startsWith('a8_prefill_') && !this.showsA8Prefill(this.selectedModel)) continue;
                     if (k === 'thinking_budget_enabled') {
@@ -1972,6 +1983,7 @@
                 return this.profiles.filter(p => p.expose_as_model || !this.matchingProfileTemplate(p));
             },
             get activeTemplateName() {
+                if (this.profileDraft?.fromTemplate) return this.profileDraft.name;
                 const profile = this.profiles.find(p => p.name === this.activeProfileName);
                 return this.matchingProfileTemplate(profile)?.name || null;
             },
@@ -2151,6 +2163,9 @@
             },
 
             isDflashDraftModel(model) {
+                if (model?.is_dflash_draft) {
+                    return true;
+                }
                 const configType = String(model?.config_model_type || '').toLowerCase();
                 if (DFLASH_DRAFTER_CONFIG_MODEL_TYPES.has(configType)) {
                     return true;
@@ -2309,6 +2324,7 @@
                 const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
                 return {
                     model_alias: s.model_alias || '',
+                    additional_aliases: [...(s.additional_aliases || [])],
                     model_type_override: s.model_type_override || '',
                     max_context_window: s.max_context_window || null,
                     max_tokens: s.max_tokens || null,
@@ -2349,6 +2365,7 @@
                         model?.deepseek_v41_engram_ssd_offload_forced === true,
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
+                    skip_vision_encoder: s.skip_vision_encoder === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -2408,6 +2425,7 @@
                     dflash_verify_mode: s.dflash_verify_mode || 'adaptive',
                     dflash_compatible: model?.dflash_compatible !== false,
                     dflash_compatibility_reason: model?.dflash_compatibility_reason || '',
+                    drafter_error: model?.drafter_error || '',
                     mtp_enabled: s.mtp_enabled || false,
                     mtp_adaptive_max_depth: [3, 4, 5, 6, 7, 8].includes(s.mtp_adaptive_max_depth)
                         ? String(s.mtp_adaptive_max_depth) : '',
@@ -2430,6 +2448,8 @@
                     trust_remote_code: s.trust_remote_code || false,
                     embedding_audio_enabled: s.embedding_audio_enabled || false,
                     embedding_audio_max_seconds: s.embedding_audio_max_seconds ?? null,
+                    embedding_query_prompt: s.embedding_query_prompt || '',
+                    embedding_document_prompt: s.embedding_document_prompt || '',
                 };
             },
 
@@ -2568,6 +2588,7 @@
                 }
                 this.activeProfileName = null;
                 this.profilesDrift = false;
+                this.profileDraft = null;
             },
 
             setScope(scope) {
@@ -2643,6 +2664,16 @@
                     this.profileError = String(e);
                 }
             },
+            loadProfileToForm(profile, fromTemplate = false) {
+                const settings = { ...this.selectedModel.settings };
+                for (const key of this.profileFields.universal) delete settings[key];
+                if ('mtp_enabled' in profile.settings) delete settings.mtp_adaptive_max_depth;
+                this.modelSettings = this.buildModelSettingsState(this.selectedModel, { ...settings, ...profile.settings });
+                this.activeProfileName = fromTemplate ? null : profile.name;
+                this.profilesDrift = false;
+                this.profileError = '';
+                this.profileDraft = { name: profile.name, fromTemplate, form: JSON.stringify(this.modelSettings) };
+            },
             async applyProfileToForm(profile, fromTemplate = false) {
                 const modelId = this.selectedModel?.id;
                 if (!modelId) return;
@@ -2670,12 +2701,14 @@
                             this.selectedModel.settings = { ...settings };
                         }
                         this.activeProfileName = activeName;
+                        this.profileDraft = null;
                         this.profilesDrift = false;
                         this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                         // Update the models list so the profile badge reflects the change
                         const m = this.models.find(m => m.id === modelId);
                         if (m) m.settings = { ...settings };
                         await this.loadProfilesForModel(modelId);
+                        return seq === this._applySeq;
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
                     } else {
@@ -2698,7 +2731,10 @@
                         { method: 'DELETE' }
                     );
                     if (r.ok) {
-                        if (this.activeProfileName === name) this.activeProfileName = null;
+                        if (this.activeProfileName === name) {
+                            this.activeProfileName = null;
+                            this.profileDraft = null;
+                        }
                         await this.loadProfilesForModel(this.selectedModel.id);
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
@@ -2738,7 +2774,8 @@
                     settings: this.formValuesForProfile(),
                 });
                 if (updated && this.activeProfileName === p.name) {
-                    await this.applyProfileToForm(updated);
+                    if (this.profileDraft) this.loadProfileToForm(updated);
+                    else await this.applyProfileToForm(updated);
                 }
             },
             async updateProfile(name, patch) {
@@ -2824,7 +2861,8 @@
                         const active = this.profiles.find(p => p.name === this.activeProfileName);
                         if (patch.settings && active?.source_template === name) {
                             const template = this.templates.find(t => t.name === name);
-                            if (template) await this.applyTemplateToForm(template);
+                            if (template && this.profileDraft) this.loadProfileToForm(template, true);
+                            else if (template) await this.applyTemplateToForm(template);
                         }
                         this.editingTemplate = null;
                     } else if (r.status === 401) {
@@ -2844,6 +2882,7 @@
                         { method: 'DELETE' }
                     );
                     if (r.ok) {
+                        if (this.profileDraft?.fromTemplate && this.profileDraft.name === name) this.profileDraft = null;
                         await this.loadTemplates();
                         if (this.selectedModel) await this.loadProfilesForModel(this.selectedModel.id);
                     } else if (r.status === 401) {
@@ -3112,7 +3151,7 @@
                 if (JSON.stringify(this.modelSettings) !== baseline) return;
                 if (this.showNewProfileForm || this.showNewTemplateForm || this.editingProfile || this.editingTemplate) return;
                 await this.loadModels();
-                if (!this.showModelSettingsModal || this.selectedModel?.id !== modelId
+                if (!this.showModelSettingsModal || this.selectedModel?.id !== modelId || this.profileDraft
                     || JSON.stringify(this.modelSettings) !== baseline) return;
                 const model = this.models.find(m => m.id === modelId);
                 if (model) await this.openModelSettings(model, true);
@@ -3127,6 +3166,7 @@
                 this.editingTemplate = null;
                 this.profileDeleteConfirm = null;
                 this.templateDeleteConfirm = null;
+                this.profileDraft = null;
                 const isDiffusion = this.isDiffusionModel(model);
                 this.activeProfileName = isDiffusion
                     ? null
@@ -3308,6 +3348,7 @@
                 } else if (device.layers_fit > 0) {
                     parts.push(window.t('modal.model_settings.prefill_helper_fits')
                         .replace('{n}', device.layers_fit));
+                    if (device.update_to) parts.push(window.t('modal.model_settings.prefill_helper_update'));
                 } else {
                     parts.push(window.t('modal.model_settings.prefill_helper_no_memory'));
                 }
@@ -3369,6 +3410,13 @@
                 }).then((resp) => {
                     if (resp.ok) model.settings = { ...(model.settings || {}), ...body };
                 }).catch(() => { /* network error */ });
+            },
+
+            prefillHelperUpdateText(device) {
+                if (!device?.update_to) return '';
+                return window.t('modal.model_settings.prefill_helper_update_required')
+                    .replace('{version}', device.version || '?')
+                    .replace('{needed}', device.update_to);
             },
 
             prefillHelperTakeoverText(device) {
@@ -3483,7 +3531,7 @@
             isA8PrefillModel(model) {
                 const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
-                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
+                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl', 'muse_glimmer', 'mistral_large5'].includes(type)
                     || ['qwen3_5', 'qwen3_6', 'qwen3_8'].some(prefix => type.startsWith(prefix));
             },
 
@@ -3632,6 +3680,7 @@
                 }
                 const payload = {
                     model_alias: ms.model_alias?.trim() || null,
+                    additional_aliases: ms.additional_aliases.map(alias => alias.trim()).filter(Boolean),
                     model_type_override: ms.model_type_override || null,
                     max_context_window: ms.max_context_window || null,
                     max_tokens: ms.max_tokens || null,
@@ -3787,6 +3836,9 @@
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
                 }
+                if (this.selectedModel?.skip_vision_encoder_supported) {
+                    payload.skip_vision_encoder = !!ms.skip_vision_encoder;
+                }
                 if (isDiffusion) {
                     Object.assign(payload, {
                         top_p: null,
@@ -3855,6 +3907,10 @@
                         embedding_audio_max_seconds: audioSeconds > 0 ? audioSeconds : null,
                     });
                 }
+                if (this.selectedModel?.model_type === 'embedding') {
+                    payload.embedding_query_prompt = ms.embedding_query_prompt || null;
+                    payload.embedding_document_prompt = ms.embedding_document_prompt || null;
+                }
                 return payload;
             },
 
@@ -3883,6 +3939,23 @@
 
                 this.savingModelSettings = true;
                 try {
+                    if (this.profileDraft) {
+                        const { name, fromTemplate, form } = this.profileDraft;
+                        const edited = this.modelSettings;
+                        if (!await this.applyProfileToForm({ name }, fromTemplate)) {
+                            if (this.profileError) {
+                                this.profileDraft = null;
+                                alert(this.profileError);
+                            }
+                            return;
+                        }
+                        if (JSON.stringify(edited) === form) {
+                            this.showModelSettingsModal = false;
+                            return;
+                        }
+                        this.modelSettings = edited;
+                        this._modelSettingsBaseline = form;
+                    }
                     const payload = this.buildModelSettingsPayload(this.modelSettings);
                     if (this._modelSettingsBaseline) {
                         // Send only edited fields so a stale form does not overwrite other changes.
@@ -4070,6 +4143,7 @@
 
             async _applySettingsResponse(data) {
                 if (data.settings && this.selectedModel) {
+                    this.profileDraft = null;
                     this.modelSettings = this.buildModelSettingsState(this.selectedModel, data.settings);
                     this.activeProfileName = data.settings.active_profile_name || null;
                     if (!this.modelSettings.is_diffusion_model) this.computeDrift();
@@ -4176,6 +4250,7 @@
                 }
                 this.activeProfileName = null;
                 this.profilesDrift = false;
+                this.profileDraft = null;
             },
 
             // Status tab functions
@@ -4220,6 +4295,8 @@
                         const data = await response.json();
                         const aliases = Array.isArray(data.aliases) ? data.aliases : [];
                         this.serverAliases = aliases;
+                        this.installMethod = data.install_method;
+                        this.naxKernelsMissing = data.nax_kernels_missing;
                         // Preserve user selection across reloads if still valid;
                         // otherwise default to the first alias when available.
                         if (this.selectedAlias && !aliases.includes(this.selectedAlias)) {
@@ -4838,6 +4915,10 @@
                 return this._launchCmd('pi');
             },
 
+            get ompCommand() {
+                return this._launchCmd('omp');
+            },
+
             get vibeCommand() {
                 const model = this.globalSettings.integrations.vibe_model;
                 const command = this._launchCmd('vibe');
@@ -4872,6 +4953,7 @@
                             integrations_openclaw_model: this.globalSettings.integrations.openclaw_model,
                             integrations_hermes_model: this.globalSettings.integrations.hermes_model,
                             integrations_pi_model: this.globalSettings.integrations.pi_model,
+                            integrations_omp_model: this.globalSettings.integrations.omp_model,
                             integrations_vibe_model: this.globalSettings.integrations.vibe_model,
                             integrations_dsh_model: this.globalSettings.integrations.dsh_model,
                             integrations_openclaw_tools_profile: this.globalSettings.integrations.openclaw_tools_profile,
@@ -4898,6 +4980,7 @@
                             splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                             splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
                             splash_strict_thinking: this.globalSettings.integrations.splash_strict_thinking,
+                            splash_exact_cached_states: this.globalSettings.integrations.splash_exact_cached_states,
                         }),
                     });
                     if (!response.ok) {
@@ -5401,9 +5484,10 @@
             formatDurationShort(seconds) {
                 if (seconds == null || !Number.isFinite(seconds)) return '—';
                 if (seconds < 1) return seconds.toFixed(1) + 's';
-                if (seconds < 60) return Math.round(seconds) + 's';
-                const minutes = Math.floor(seconds / 60);
-                const rem = Math.round(seconds % 60);
+                const rounded = Math.round(seconds);
+                if (rounded < 60) return rounded + 's';
+                const minutes = Math.floor(rounded / 60);
+                const rem = rounded % 60;
                 if (minutes < 60) return minutes + 'm ' + rem + 's';
                 const hours = Math.floor(minutes / 60);
                 return hours + 'h ' + (minutes % 60) + 'm';
@@ -8362,7 +8446,7 @@
                         this.hfUpdates = updates;
                         this.hfSuccess = window.t('js.success.download_started').replace('{repo_id}', repoId);
                         if (this.hfRepoId.trim().toLowerCase() === repoId.toLowerCase()) this.hfRepoId = '';
-                        this.closeModelDetail();
+                        if (this.hfModelDetail?.repo_id === repoId) this.closeModelDetail();
                         await this.loadHFTasks();
                         this.startHFRefresh();
                         setTimeout(() => { this.hfSuccess = ''; }, 5000);
@@ -9591,11 +9675,12 @@
 
             // Model detail modal
             async openModelDetail(repoId, tab = 'card') {
+                this.closeModelDetail();
+                const controller = new AbortController();
+                this.modelDetailController = controller;
                 this.hfModelDetailLoading = true;
-                this.hfModelDetail = null;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
-                const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), 15000);
                 // A download still starts when the file list does not load.
                 const unavailable = (message) => {
@@ -9612,25 +9697,34 @@
                     const params = new URLSearchParams({ repo_id: repoId });
                     const response = await fetch(`/admin/api/hf/model-info?${params}`, { signal: controller.signal });
                     if (response.ok) {
-                        this.hfModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (this.modelDetailController !== controller) return;
+                        this.hfModelDetail = detail;
                         this.resetHfSelection();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (this.modelDetailController !== controller) return;
                         unavailable(data.detail || window.t('js.error.fetch_model_info_failed'));
                     }
                 } catch (err) {
+                    if (this.modelDetailController !== controller) return;
                     unavailable(err.name === 'AbortError'
                         ? window.t('js.error.hf_timeout') : window.t('js.error.hf_connect_failed'));
                     console.error('Failed to fetch model info:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.hfModelDetailLoading = false;
+                    if (this.modelDetailController === controller) {
+                        this.modelDetailController = null;
+                        this.hfModelDetailLoading = false;
+                    }
                 }
             },
 
             closeModelDetail() {
+                this.modelDetailController?.abort();
+                this.modelDetailController = null;
                 this.hfModelDetail = null;
                 this.hfModelDetailLoading = false;
                 this.msModelDetail = null;
@@ -9647,11 +9741,21 @@
             },
 
             isHfFileLocked(file) {
-                return file.required || file.local;
+                return file.local || (file.required && file.kind !== 'weights');
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (this.isHfFileLocked(file) || !!this.hfSelectedFiles[file.name]);
+            },
+
+            hfSkipsRequired() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && !file.local && !this.isHfFileSelected(file));
+            },
+
+            hfLacksWeights() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && file.kind === 'weights' && !file.local && !file.outdated);
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -9682,8 +9786,13 @@
                     && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
             },
 
-            hfUpdateSize() {
+            hfUpdateNames() {
                 const names = new Set(this.hfModelDetail?.update_files || []);
+                return this.hfSelectedNames().filter(name => names.has(name));
+            },
+
+            hfUpdateSize() {
+                const names = new Set(this.hfUpdateNames());
                 return (this.hfModelDetail?.files || [])
                     .filter(file => names.has(file.name))
                     .reduce((total, file) => total + (file.size || 0), 0);
@@ -9726,21 +9835,17 @@
             // =================================================================
 
             async initMsDownloader() {
-                if (this.msInitialized) return;
-                this.msInitialized = true;
+                if (this.msAvailable !== null) return;
                 try {
                     const response = await fetch('/admin/api/ms/status');
                     if (response.ok) {
                         const data = await response.json();
-                        this.msAvailable = data.available === true;
-                    } else {
-                        this.msAvailable = false;
+                        if (typeof data.available === 'boolean') this.msAvailable = data.available;
                     }
                 } catch (err) {
-                    this.msAvailable = false;
                     console.error('Failed to check MS status:', err);
                 }
-                if (this.msAvailable) {
+                if (this.msAvailable !== false) {
                     await this.loadMSTasks();
                 }
             },
@@ -10017,23 +10122,28 @@
 
             // MS Model detail modal
             async openMsModelDetail(repoId) {
-                this.msModelDetailLoading = true;
-                this.msModelDetail = null;
+                this.closeModelDetail();
                 const controller = new AbortController();
+                this.modelDetailController = controller;
+                this.msModelDetailLoading = true;
                 const timeoutId = setTimeout(() => controller.abort(), 20000);
                 try {
                     const params = new URLSearchParams({ model_id: repoId });
                     const response = await fetch(`/admin/api/ms/model-info?${params}`, { signal: controller.signal });
                     if (response.ok) {
-                        this.msModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (this.modelDetailController !== controller) return;
+                        this.msModelDetail = detail;
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     } else {
                         const data = await response.json().catch(() => ({}));
+                        if (this.modelDetailController !== controller) return;
                         this.msError = data.detail || window.t('js.error.fetch_model_info_failed');
                         setTimeout(() => { this.msError = ''; }, 5000);
                     }
                 } catch (err) {
+                    if (this.modelDetailController !== controller) return;
                     if (err.name === 'AbortError') {
                         this.msError = window.t('js.error.ms_timeout');
                     } else {
@@ -10043,7 +10153,10 @@
                     console.error('Failed to fetch MS model info:', err);
                 } finally {
                     clearTimeout(timeoutId);
-                    this.msModelDetailLoading = false;
+                    if (this.modelDetailController === controller) {
+                        this.modelDetailController = null;
+                        this.msModelDetailLoading = false;
+                    }
                 }
             },
         }

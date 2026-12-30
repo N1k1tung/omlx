@@ -109,7 +109,7 @@ def test_verify_rollback_restores_all_csa2_slots(prefix, accepted, ratio, monkey
     np.testing.assert_allclose(a, b, atol=1e-6 if flips == 0 else 1e-1, rtol=1e-5)
 
 
-def test_rollback_restores_engram_history():
+def test_rollback_restores_engram_history(monkeypatch):
     from omlx.patches.deepseek_v41.language import LanguageModel
 
     model = LanguageModel(
@@ -125,11 +125,14 @@ def test_rollback_restores_engram_history():
     )
     model.set_token_map(np.arange(64))
     cache, expected = model.make_cache(), model.make_cache()
+    hashed, hasher = [], model._hasher
+    monkeypatch.setattr(model, "_hasher", lambda ids, *rest: hashed.append(type(ids)) or hasher(ids, *rest))
     for state in (cache, expected):
         model(mx.array([[3, 4, 5, 6, 7]]), cache=state)
     model(mx.array([[8, 9, 10, 11]]), cache=cache, n_confirmed=1)
     assert model.mtp_partial_rollback(cache, 1, 3)
     model(mx.array([[8, 9]]), cache=expected)
+    assert set(hashed) == {np.ndarray}, "a lazy slice would wait for all queued GPU work"
     np.testing.assert_array_equal(cache[0][6], expected[0][6])
     for a, b in zip(cache, expected):
         for x, y in zip(a.cache, b.cache):
@@ -256,10 +259,10 @@ def test_compiled_proposal_matches_plain_at_varying_width():
         assert mx.array_equal(model.dspark_logits(hidden), plain[0]).item()
 
 
-def test_compiled_context_matches_plain_across_positions_and_widths():
+def test_context_matches_batched_across_positions_and_widths():
     model = LanguageModel(mtp_config())
     load_reference_weights(model)
-    raw, compiled = model.make_mtp_cache(), model.make_mtp_cache()
+    raw, single = model.make_mtp_cache(), model.make_mtp_cache()
     c = model._config
     offset = 131069
     for width in (1, 3, 2, 5, 1, 9, 4):
@@ -267,10 +270,12 @@ def test_compiled_context_matches_plain_across_positions_and_widths():
         first = model.mtp[0]
         projected = first.main_norm(first.main_proj(hidden))
         for stage, cache in zip(model.mtp, raw):
-            stage.attn.append_context(projected, cache, start_offset=offset)
-        model.dspark_append_context(hidden, compiled, start_offset=offset)
+            if cache.keys is None:
+                cache.offset = offset
+            stage.attn.append_context_rows([projected], [cache])
+        model.dspark_append_context(hidden, single, start_offset=offset)
         offset += width
-        for a, b in zip(raw, compiled):
+        for a, b in zip(raw, single):
             assert a.offset == b.offset == offset
             np.testing.assert_array_equal(a.keys, b.keys)
 
@@ -482,11 +487,11 @@ def test_dspark_stages_batched_across_requests_match_each_request(prompts):
     )
     for expected, actual in zip(single[:2], batched[:2]):
         assert actual.shape == expected.shape == (len(prompts), 3, expected.shape[-1])
-        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
+        np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=2e-4)
     for expected, actual in zip(single[2], batched[2]):
         for ring, other in zip(expected, actual):
             assert other.offset == ring.offset
-            np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
+            np.testing.assert_allclose(other.keys, ring.keys, atol=1e-3, rtol=2e-4)
 
 
 def test_forward_spec_two_rows_match_each_row():

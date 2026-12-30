@@ -12,32 +12,25 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
-from . import decode_fused, decode_moe
-from .head import project_logits
-from .language import (
-    Attention,
-    Block,
-    RMSNorm,
-    _rope_positions,
-    _rope_table,
-    hc_mixes,
-    hc_post,
-    hc_pre,
-    rope,
-)
-from .quantization import quantize_activation
+from . import decode_fused
+from .head import head_logits, project_logits
+from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
+from .quantization import pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
-    def context_keys(self, main_x, positions=None, *, cos=None, sin=None):
+    def context_rows(self, main_x, start):
+        positions = range(start, start + main_x.shape[1])
+        kv = decode_fused.tensor_unit_rows(self.wkv, main_x)
+        kv = self.wkv(main_x) if kv is None else kv
         return quantize_activation(
-            rope(self.kv_norm(self.wkv(main_x)), positions, self._config, False, cos=cos, sin=sin)
-        )[:, None]
+            rope(self.kv_norm(kv), positions, self._config, False)
+        )
 
     def append_context(self, main_x, cache, *, start_offset=None):
         start = cache.offset if start_offset is None else start_offset
-        positions = range(start, start + main_x.shape[1])
-        cache.append(self.context_keys(main_x, positions), start_offset=start_offset)
+        kv = self.context_rows(main_x, start)
+        cache.append(kv[:, None], start_offset=start_offset)
 
     def append_context_rows(self, main_xs, caches):
         """append_context for several requests' newly committed rows in one projection."""
@@ -112,7 +105,18 @@ class DSparkAttention(Attention):
         )
         # 1017 reference DSparkAttention: act_quant(o) before the wo_a einsum.
         grouped = quantize_activation(out.reshape(batch, length, c.o_groups, -1))
-        weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
+        weight = self.wo_a.weight
+        if isinstance(self.wo_a, nn.QuantizedLinear):
+            weight = mx.dequantize(
+                weight,
+                self.wo_a.scales,
+                self.wo_a.get("biases"),
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+                dtype=mx.bfloat16,
+            )
+        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
@@ -165,6 +169,16 @@ class DSparkBlock(Block):
             self.confidence_head = ConfidenceHead(c)
 
     def __call__(self, h, pre, cache):
+        c = self._config
+        items = cache if isinstance(cache, list) else [cache]
+        if (
+            h.shape[0] * h.shape[1] <= decode_fused.MAX_BATCH
+            and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
+            and decode_fused.supported(self, c)
+        ):
+            rings = [pack_activation(item.keys[0, 0]) for item in items]
+            trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
+            return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c, {})
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
@@ -172,19 +186,46 @@ class DSparkBlock(Block):
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
-        x = self.ffn_norm(hc_pre(h, ap))
-        flat = x.reshape(-1, self._config.dim)
-        if (
-            mx.default_device() == mx.gpu
-            and 1 <= flat.shape[0] <= decode_fused.MAX_BATCH
-            and decode_moe.supported(self.ffn, flat[:1], self._config)
-        ):
-            f = decode_moe.fused_decode_moe_nb(self.ffn, flat, self._config)[0]
-            f = f.reshape(x.shape)
-        else:
-            f = self.ffn(x, None)
-        h = hc_post(f, h, fo, fc)
+        h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
         return h, fp
+
+    def queue_block(self, model, main_hidden, row, anchor, cache, depth):
+        """proposal_forward for a verify whose last committed row (``row``, an array) the
+        host does not know yet, from the first stage. Returns the draft logits and every
+        stage's context rows of ``main_hidden``, or None where the fused stages do not run."""
+        c = model._config
+        ready = all(
+            item.keys is not None
+            and item.keys.shape[2] == c.window_size
+            and decode_fused.supported(stage, stage._config)
+            for stage, item in zip(model.mtp, cache)
+        )
+        if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
+            return None
+        start, rows = cache[0].offset, main_hidden.shape[1]
+        projected = decode_fused.tensor_unit_rows(self.main_proj, main_hidden)
+        projected = self.main_norm(self.main_proj(main_hidden) if projected is None else projected)
+        cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
+        at = row + mx.arange(depth)
+        slots = mx.arange(c.window_size)
+        age = (start + row - slots) % c.window_size
+        held = mx.where(age <= row, c.window_size + row - age, slots)
+        context = [stage.attn.context_rows(projected, start) for stage in model.mtp]
+        # mlx: launches of different command buffers overlap, a barrier stops all of its own.
+        mx.async_eval(context)
+        rings = [
+            pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
+            for item, kv in zip(cache, context)
+        ]
+        mx.async_eval(rings)
+        h, pre = _block_input(model, anchor.reshape(1, 1), depth)
+        shared = {}
+        for stage, ring in zip(model.mtp, rings):
+            h, pre = decode_fused.draft_block_nb(
+                stage, h, pre, [ring], cos[at], sin[at], stage._config, shared
+            )
+        normed = decode_fused.output_norm(model.mtp[-1].norm, h, pre, shared, c)
+        return head_logits(model.head, normed, draft=True), context
 
 
 def make_stages(c):
@@ -201,27 +242,6 @@ def make_stages(c):
 
 def make_cache(c):
     return [DSparkContextCache(c.window_size) for _ in range(c.n_mtp_layers)]
-
-
-def append_context_compiled(model, main_hidden, cache, start_offset):
-    """Project short committed prefixes with positions supplied as arrays."""
-    c = model._config
-    start = cache[0].offset if start_offset is None else start_offset
-    cos, sin = _rope_table(
-        (c.rope_head_dim, c.rope_theta, 0, c.rope_factor, c.beta_fast, c.beta_slow),
-        _rope_positions(range(start, start + main_hidden.shape[1])),
-    )
-    compiled = getattr(model, "_omlx_dspark_context_compiled", None)
-    if compiled is None:
-        def body(hidden, cos, sin):
-            first = model.mtp[0]
-            projected = first.main_norm(first.main_proj(hidden))
-            return tuple(stage.attn.context_keys(projected, cos=cos, sin=sin) for stage in model.mtp)
-
-        compiled = mx.compile(body)
-        object.__setattr__(model, "_omlx_dspark_context_compiled", compiled)
-    for item, keys in zip(cache, compiled(main_hidden, cos, sin)):
-        item.append(keys, start_offset=start)
 
 
 def forward_spec(model, input_ids, main_hidden, cache, *, temperature=0.0):
@@ -278,7 +298,7 @@ def proposal_forward(model, input_ids, cache, draft_length=None):
     """Compute parallel draft logits; the shared loop applies Markov biases."""
     h = proposal_hidden(model, input_ids, cache, draft_length)
     final = model.mtp[-1]
-    return project_logits(final.norm(h), model.head), h
+    return head_logits(model.head, final.norm(h), draft=True), h
 
 
 def proposal_hidden(model, input_ids, cache, draft_length=None):
@@ -286,6 +306,14 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     (several requests' blocks can share one head projection)."""
     c = model._config
     width = max(1, min(draft_length or c.dspark_block_size, c.dspark_block_size))
+    h, pre = _block_input(model, input_ids, width)
+    for stage, item in zip(model.mtp, cache):
+        h, pre = stage(h, pre, item)
+    return hc_pre(h, pre)
+
+
+def _block_input(model, input_ids, width):
+    c = model._config
     input_ids = input_ids.reshape(input_ids.shape[0], -1)[:, -1:]
     ids = mx.concatenate(
         [
@@ -300,86 +328,39 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     )
     h = mx.repeat(model.embed(ids)[..., None, :], c.hc_mult, -2)
     pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
-    for stage, item in zip(model.mtp, cache):
-        h, pre = stage(h, pre, item)
-    return hc_pre(h, pre)
-
-
-def _proposal_body(model, hidden_only=False):
-    """Array-only DSpark proposal graph for ``mx.compile``.
-
-    Stage caches are passed as their key arrays plus the already-built RoPE
-    tables. That avoids baking the advancing cache offset into a scalar
-    constant: ``mx.compile`` retraces whenever such a constant changes, which
-    is every decode token and is what made the first compiled path slower.
-    """
-
-    c = model._config
-
-    def body(input_ids, cache_keys, cos, sin, width):
-        input_ids = input_ids.reshape(input_ids.shape[0], -1)[:, -1:]
-        ids = mx.concatenate(
-            [
-                input_ids,
-                mx.full(
-                    (input_ids.shape[0], width - 1),
-                    c.dspark_noise_token_id,
-                    dtype=input_ids.dtype,
-                ),
-            ],
-            axis=1,
-        )
-        h = mx.repeat(model.embed(ids)[..., None, :], c.hc_mult, -2)
-        pre = mx.broadcast_to(
-            (mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1]
-        )
-        for stage, keys in zip(model.mtp, cache_keys):
-            h, pre = stage(h, pre, SimpleNamespace(keys=keys, cos=cos, sin=sin))
-        h = hc_pre(h, pre)
-        if hidden_only:
-            return h
-        final = model.mtp[-1]
-        return project_logits(final.norm(h), model.head), h
-
-    return body
+    return h, pre
 
 
 def proposal_forward_compiled(model, input_ids, cache, draft_length=None, *, hidden_only=False):
-    """``proposal_forward`` in one compiled graph when the context is ready.
-
-    The draft head is speculative, so only its acceptance rate changes; the
-    target verifier still produces the emitted distribution. An empty or
-    unwritten context falls back to the ordinary function. RoPE tables are
-    built outside the graph and carried as array inputs, so advancing context
-    positions do not retrace the graph. Graphs are cached per draft width and
-    whether the vocabulary head is omitted for shared projection.
-    """
+    """Compile the proposal with array positions when the stages run synchronously."""
     c = model._config
     width = max(1, min(draft_length or c.dspark_block_size, c.dspark_block_size))
-    keys = tuple(item.keys for item in cache)
-    offsets = tuple(item.offset for item in cache)
     proposal = proposal_hidden if hidden_only else proposal_forward
-    if len(keys) != len(model.mtp) or any(k is None for k in keys):
-        return proposal(model, input_ids, cache, draft_length=draft_length)
-    offset = offsets[0]
-    if any(o != offset for o in offsets):
-        return proposal(model, input_ids, cache, draft_length=draft_length)
-    params = (
-        c.rope_head_dim,
-        c.rope_theta,
-        0,
-        c.rope_factor,
-        c.beta_fast,
-        c.beta_slow,
-    )
-    cos, sin = _rope_table(params, _rope_positions(range(offset, offset + width)))
+    # Fused stages submit work with mx.async_eval, which MLX forbids inside mx.compile.
+    if len(cache) != len(model.mtp) or any(
+        item.keys is None
+        or item.offset != cache[0].offset
+        or (
+            item.keys.shape[2] == c.window_size
+            and decode_fused.supported(stage, stage._config)
+        )
+        for stage, item in zip(model.mtp, cache)
+    ):
+        return proposal(model, input_ids, cache, width)
+
     compiled = getattr(model, "_omlx_dspark_proposal_compiled", None)
-    if not isinstance(compiled, dict):
+    if compiled is None:
         compiled = {}
         object.__setattr__(model, "_omlx_dspark_proposal_compiled", compiled)
     key = (width, hidden_only)
-    body = compiled.get(key)
-    if body is None:
-        body = mx.compile(_proposal_body(model, hidden_only))
-        compiled[key] = body
-    return body(input_ids, keys, cos, sin, width)
+    if key not in compiled:
+        def body(ids, keys, offset, cos, sin):
+            items = [
+                SimpleNamespace(keys=k, offset=offset, cos=cos, sin=sin) for k in keys
+            ]
+            return proposal(model, ids, items, width)
+
+        compiled[key] = mx.compile(body)
+    start = cache[0].offset
+    cos, sin = decode_fused.draft_trig(c, [start], width)
+    return compiled[key](input_ids, tuple(item.keys for item in cache), mx.array(start), cos, sin)

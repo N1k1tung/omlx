@@ -28,17 +28,18 @@ Numerics and batch invariance:
 from functools import cache
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_skinny_qmm import split as _nax_split
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
 
 from .gguf import FORMATS
-from .gguf_quant import header as gguf_header
+from .gguf_quant import GGUFProjection, header as gguf_header
 from .packed_attention import _READ
 
 MAX_ROWS = 16
-ATTN_BLOCK_KEYS = 128
+ATTN_BLOCK_KEYS = 64
 MXFP8 = ("mxfp8", 8, 32)
 GGUF_Q8 = ("gguf", 8, 32)
 GGUF_Q5 = ("gguf", 13, 256)
@@ -47,6 +48,7 @@ GGUF_Q8_PAIR = (GGUF_Q8, GGUF_Q8)
 GGUF_Q5_PAIR = (GGUF_Q5, GGUF_Q5)
 GGUF_Q6_PAIR = (GGUF_Q6, GGUF_Q6)
 GGUF_SHARED_SPLIT = 8
+BF16 = ("bf16", 16, 64)
 
 ACT_QUANT_HEADER = r"""
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -66,14 +68,15 @@ inline float act_scale(float amax) {
 // E4M3FN round-to-nearest-even of a value already clamped to [-448, 448].
 inline float round_e4m3(float v) {
     const float a = abs(v);
-    const int step_e = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
-    const float step = as_type<float>(uint(step_e + 127) << 23);
-    const float q = min(rint(a / step) * step, 448.0f);
+    const uint top = max((as_type<uint>(a) >> 23) + 20u, 141u);
+    const float shift = as_type<float>((top << 23) | 0x400000u);
+    const float q = (a + shift) - shift;
     return v < 0.0f ? -q : q;
 }
 // One act_quant(inplace) element: x / s clamped, cast to fp8, times s, cast to bf16.
 inline float act_quant_value(float x, float s) {
-    return float(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
+    const float inverse = as_type<float>(0x7F000000u - as_type<uint>(s));
+    return float(bfloat16_t(round_e4m3(clamp(x * inverse, -448.0f, 448.0f)) * s));
 }
 inline void store_aq(device float& dst, float v) { dst = v; }
 inline void store_aq(device bfloat16_t& dst, float v) { dst = bfloat16_t(v); }
@@ -115,7 +118,7 @@ def format_tag(formats):
 
 
 def _k_split(total_n, groups):
-    s = min(_nax_split(total_n), 8)
+    s = max(min(_nax_split(total_n), 8), 4)
     while s > 1 and s > groups:
         s //= 2
     return s
@@ -130,7 +133,7 @@ def format_supported(fmt, n, k):
         return gs == 32 and k % 32 == 0
     if mode == "affine":
         return bits in (2, 3, 4, 5, 6, 8) and gs in (32, 64, 128) and k % gs == 0
-    return False
+    return mode == "bf16" and k % gs == 0
 
 
 _HEADER = NAX_TILE_HEADER + ACT_QUANT_HEADER + r"""
@@ -449,12 +452,20 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
     acc[0] = Frag::dtype_frag_t<float>(0);
     acc[1] = Frag::dtype_frag_t<float>(0);
 
+    uint2 nv[2][2];
+    OMLX_NAX_UNROLL
+    for (int f = 0; f < 2; ++f)
+        for (int i = 0; i < 2; ++i)
+            nv[f][i] = *(const device uint2*)(wrow[f][i] + sg * 32);
     for (int g = sg; g < GROUPS; g += S) {
         uint2 wv[2][2];
+        const int next = g + S < GROUPS ? g + S : g;
         OMLX_NAX_UNROLL
         for (int f = 0; f < 2; ++f)
-            for (int i = 0; i < 2; ++i)
-                wv[f][i] = *(const device uint2*)(wrow[f][i] + g * 32);
+            for (int i = 0; i < 2; ++i) {
+                wv[f][i] = nv[f][i];
+                nv[f][i] = *(const device uint2*)(wrow[f][i] + next * 32);
+            }
         Frag::dtype_frag_t<float> part[2];
         part[0] = Frag::dtype_frag_t<float>(0);
         part[1] = Frag::dtype_frag_t<float>(0);
@@ -490,6 +501,52 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
             for (int i = 0; i < 2; ++i)
                 for (int c = 0; c < 4; ++c)
                     acc[f][4 * i + c] += part[f][4 * i + c] * sc4[c];
+        }
+    }
+}
+
+template <int K, int S, int NB, typename W_PTR>
+__attribute__((always_inline)) inline void bf16_nax_accum(
+    const device bfloat16_t* x, W_PTR w, int n0, int sg, int fm, int fn, int q4,
+    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
+{
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
+    constexpr int GROUPS = K / 64;
+
+    const device bfloat16_t* wrow[2][2];
+    OMLX_NAX_UNROLL
+    for (int f = 0; f < 2; ++f)
+        for (int i = 0; i < 2; ++i)
+            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * K + 16 * q4;
+    const device bfloat16_t* xrow[2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i)
+        xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 16 * q4;
+
+    acc[0] = Frag::dtype_frag_t<float>(0);
+    acc[1] = Frag::dtype_frag_t<float>(0);
+
+    for (int g = sg; g < GROUPS; g += S) {
+        OMLX_NAX_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            Frag::dtype_frag_t<bfloat16_t> A;
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 64 * g + 4 * j);
+                OMLX_NAX_UNROLL
+                for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+            }
+            Frag::dtype_frag_t<bfloat16_t> B[2];
+            OMLX_NAX_UNROLL
+            for (int f = 0; f < 2; ++f)
+                for (int i = 0; i < 2; ++i) {
+                    const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(wrow[f][i] + 64 * g + 4 * j);
+                    OMLX_NAX_UNROLL
+                    for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wv[c];
+                }
+            Frag::mma(acc[0], acc[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
         }
     }
 }
@@ -533,6 +590,8 @@ def _nax_role_macros(roles):
         if mode == "gguf":
             quant = {8: "q8", 13: "q5", 14: "q6"}[bits]
             call = f"{quant}_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
+        elif mode == "bf16":
+            call = "bf16_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
         elif mode == "affine":
             call = f"aff_nax_accum<K_, {bits}, {gs}, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
         else:
@@ -576,6 +635,15 @@ _GEMV_PAIR_SOURCE = r"""
                         if (in_b) store_aq(yb[base + 16 * f + c], acc[f][4 * i + c]);
                         else store_aq(ya[base + 16 * f + c], acc[f][4 * i + c]);
                     }
+            }
+            if (SUMS) {
+                float4 a = 0.0f;
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c) { const float v = float(bfloat16_t(acc[f][4 * i + c])); a[c] += v * v; }
+                float sq = (a.x + a.y) + (a.z + a.w);
+                sq += simd_shuffle_xor(sq, 1u);
+                sq += simd_shuffle_xor(sq, 8u);
+                if (r < NB && fn == 0) (in_b ? sums_b : sums_a)[(r * N_CUR + n0) / 32] = sq;
             }
         }
     }
@@ -930,7 +998,7 @@ _SWIGLU_AQ_SOURCE = r"""
     hqs[idx] = bfloat16_t(act_quant_value(y, s));
 """
 
-_HEAD_BF16_SOURCE = r"""
+_GGUF_HEAD_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
     static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
@@ -947,10 +1015,8 @@ _HEAD_BF16_SOURCE = r"""
         for (int i = 0; i < 2; ++i)
 #ifdef GGUF_Q6_HEAD
             wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 256) * sizeof(block_q6_K);
-#elif defined(GGUF_Q5_HEAD)
-            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 256) * sizeof(block_q5_K);
 #else
-            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * K + 16 * q4;
+            wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * (K / 256) * sizeof(block_q5_K);
 #endif
     const device bfloat16_t* xrow[2];
     OMLX_NAX_UNROLL
@@ -981,15 +1047,13 @@ _HEAD_BF16_SOURCE = r"""
                     const float scale = float(block->d) * float(block->scales[(at % 256) / 16]);
                     const int4 codes = q6_code4((const device uchar*)block, at % 256);
                     const auto wv = vec<bfloat16_t, 4>(float4(codes) * scale);
-#elif defined(GGUF_Q5_HEAD)
+#else
                     const device auto* block = (const device block_q5_K*)wrow[f][i] + at / 256;
                     const uchar2 sm = get_scale_min_k4_just2((at % 256) / 32, 0, block->scales);
                     const float scale = float(block->d) * float(sm[0]);
                     const float bias = float(block->dmin) * float(sm[1]);
                     const int4 codes = q5_code4((const device uchar*)block, at % 256);
                     const auto wv = vec<bfloat16_t, 4>(float4(codes) * scale - bias);
-#else
-                    const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(wrow[f][i] + 64 * g + 4 * j);
 #endif
                     OMLX_NAX_UNROLL
                     for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wv[c];
@@ -1028,7 +1092,7 @@ def _pair_kernel(formats):
     return mx.fast.metal_kernel(
         name=f"v41_decode_gemv_fp8_nax_{tag}",
         input_names=input_names,
-        output_names=["ya", "yb"],
+        output_names=["ya", "yb", "sums_a", "sums_b"],
         source=_GEMV_PAIR_SOURCE,
         header=header,
     )
@@ -1091,17 +1155,14 @@ def _swiglu_aq_kernel():
 
 
 @cache
-def _head_bf16_kernel(qtype):
-    header = _HEADER
-    tag = "bf16"
-    if qtype is not None:
-        macro, tag, packed_header = _GGUF_HEAD_HEADERS[qtype]
-        header += f"\n#define {macro}\n" + gguf_header() + packed_header
+def _gguf_head_kernel(qtype):
+    macro, tag, packed_header = _GGUF_HEAD_HEADERS[qtype]
+    header = _HEADER + f"\n#define {macro}\n" + gguf_header() + packed_header
     return mx.fast.metal_kernel(
         name=f"v41_{tag}_head_nax_fp32_output",
         input_names=["x", "w"],
         output_names=["y"],
-        source=_HEAD_BF16_SOURCE,
+        source=_GGUF_HEAD_SOURCE,
         header=header,
     )
 
@@ -1226,7 +1287,10 @@ def _biases(p):
 
 def raw_weight_format(p):
     """Like decode_moe.weight_format, but also accepts quantize_input=False
-    projections (e.g. compressor and indexer weights) whose inputs are bf16."""
+    projections (e.g. compressor and indexer weights) whose inputs are bf16, and
+    plain bf16 weights."""
+    if isinstance(p, nn.Linear):
+        return BF16 if p.weight.dtype == mx.bfloat16 and "bias" not in p else None
     mode = getattr(p, "mode", None)
     if mode == "mxfp8":
         return MXFP8 if p.group_size == 32 and "biases" not in p else None
@@ -1242,36 +1306,51 @@ def raw_weight_format(p):
     return None
 
 
-def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
-    """One or two projections on NAX: x [NB, K] -> (ya [NB, NA], yb [NB, NB_ROWS] or None)."""
-    nb_vecs = int(x.shape[0])
-    na, k = int(a.weight.shape[0]), int(a.input_dims)
-    nb_rows = 0 if b is None else int(b.weight.shape[0])
-    if a.mode == "gguf":
-        formats = _GGUF_PAIRS[a.qtype]
-        s = 8
-        inputs = [x, a.weight, a.weight if b is None else b.weight]
-    else:
-        fa = raw_weight_format(a)
-        fb = fa if b is None else raw_weight_format(b)
-        formats = (fa, fb)
-        groups = k // max(fa[2], fb[2])
-        s = _k_split(na + nb_rows, groups)
-        dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(_biases(a).dtype))
-        inputs = [
-            x.astype(mx.bfloat16),
-            a.weight, a.scales, _biases(a),
-            *((b.weight, b.scales, _biases(b)) if b is not None else dummy),
-        ]
-    ya, yb = _pair_kernel(formats)(
-        inputs=inputs,
-        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s)],
+def input_dims(p):
+    """The input width K of a projection."""
+    return int(p.weight.shape[1] if isinstance(p, nn.Linear) else p.input_dims)
+
+
+def _parts(p):
+    if isinstance(p, nn.Linear):
+        return p.weight, _dummy(mx.uint8), _dummy(mx.float32)
+    return p.weight, p.scales, _biases(p)
+
+
+def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16, sums=False):
+    """One or two projections on NAX: x [NB, K] -> (ya [NB, NA], yb [NB, NB_ROWS] or None),
+    with ``sums`` also the sums of squares of ya and yb by 32 columns."""
+    if isinstance(a, GGUFProjection):
+        rows = int(a.weight.shape[0]), 0 if b is None else int(b.weight.shape[0])
+        other = a if b is None else b
+        out = _run_pair(
+            x, _GGUF_PAIRS[a.qtype], (a.weight,), (other.weight,),
+            rows, a.input_dims, out_dtype, sums,
+        )
+        if b is None:
+            return out[0], None
+        return out if sums else out[:2]
+    fa = raw_weight_format(a)
+    if b is None:
+        dummy = (_dummy(a.weight.dtype), _dummy(mx.uint8), _dummy(mx.float32))
+        return _run_pair(x, (fa, fa), _parts(a), dummy, (int(a.weight.shape[0]), 0), input_dims(a), out_dtype)[0], None
+    rows = int(a.weight.shape[0]), int(b.weight.shape[0])
+    out = _run_pair(x, (fa, raw_weight_format(b)), _parts(a), _parts(b), rows, input_dims(a), out_dtype, sums)
+    return out if sums else out[:2]
+
+
+def _run_pair(x, formats, a, b, rows, k, out_dtype, sums=False):
+    nb_vecs, (na, nb_rows) = int(x.shape[0]), rows
+    s = 8 if formats[0][0] == "gguf" else _k_split(na + nb_rows, k // max(f[2] for f in formats))
+    return _pair_kernel(formats)(
+        inputs=[x.astype(mx.bfloat16), *a, *b],
+        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s), ("SUMS", sums)],
         grid=((na + nb_rows) // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
-        output_shapes=[(nb_vecs * na,), (nb_vecs * nb_rows if b is not None else 1,)],
-        output_dtypes=[out_dtype, out_dtype],
+        output_shapes=[(nb_vecs, na), (nb_vecs, max(nb_rows, 1))]
+        + ([(nb_vecs, na // 32), (nb_vecs, nb_rows // 32)] if sums else [(1,), (1,)]),
+        output_dtypes=[out_dtype, out_dtype, mx.float32, mx.float32],
     )
-    return ya.reshape(nb_vecs, na), (yb.reshape(nb_vecs, nb_rows) if b is not None else None)
 
 
 def wqb_rope_nax(att, qrq, cos, sin, c):
@@ -1292,9 +1371,9 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
         template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
-        output_shapes=[(nb_vecs * nq,)],
+        output_shapes=[(nb_vecs, nq)],
         output_dtypes=[mx.bfloat16],
-    )[0].reshape(nb_vecs, nq)
+    )[0]
 
 
 def woa_nax(oq, wq, ws, c, quantize=True):
@@ -1315,9 +1394,9 @@ def woa_nax(oq, wq, ws, c, quantize=True):
         ],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
-        output_shapes=[(nb_vecs * rows,)],
+        output_shapes=[(nb_vecs, rows)],
         output_dtypes=[mx.bfloat16],
-    )[0].reshape(nb_vecs, rows)
+    )[0]
 
 
 def shared_up_nax(xq, shared, limit, c):
@@ -1333,22 +1412,6 @@ def shared_up_nax(xq, shared, limit, c):
         output_shapes=[(nb_vecs, inter)],
         output_dtypes=[mx.bfloat16],
     )[0]
-
-
-def shared_down_nax(hqs, partial, shared, c):
-    """Shared expert w2 + routed partial sum -> bf16 [NB, DIM]."""
-    nb_vecs = int(hqs.shape[0])
-    dim, inter = c.dim, c.moe_inter_dim
-    fmt = raw_weight_format(shared.w2)
-    s = _k_split(dim, inter // fmt[2])
-    return _shared_down_kernel(fmt)(
-        inputs=[hqs.astype(mx.bfloat16), partial, shared.w2.weight, shared.w2.scales, _biases(shared.w2)],
-        template=[("DIM", dim), ("INTER", inter), ("NB", nb_vecs), ("S", s)],
-        grid=(dim // 32 * s * 32, 1, 1),
-        threadgroup=(s * 32, 1, 1),
-        output_shapes=[(nb_vecs * dim,)],
-        output_dtypes=[mx.bfloat16],
-    )[0].reshape(nb_vecs, dim)
 
 
 def head_bf16_nax(x, weight, *, packed=None):
@@ -1370,15 +1433,19 @@ def head_bf16_nax(x, weight, *, packed=None):
         or width % 64 != 0
     ):
         return None
-    s = _k_split(rows, width // 64)
-    return _head_bf16_kernel(None if packed is None else packed[0])(
-        inputs=[x.reshape(nb_vecs, width), weight if packed is None else packed[1]],
-        template=[("N", rows), ("K", width), ("NB", nb_vecs), ("S", s)],
-        grid=(rows // 32 * s * 32, 1, 1),
-        threadgroup=(s * 32, 1, 1),
-        output_shapes=[(*x.shape[:-1], rows)],
-        output_dtypes=[mx.float32],
-    )[0]
+    if packed is not None:
+        s = _k_split(rows, width // 64)
+        return _gguf_head_kernel(packed[0])(
+            inputs=[x.reshape(nb_vecs, width), packed[1]],
+            template=[("N", rows), ("K", width), ("NB", nb_vecs), ("S", s)],
+            grid=(rows // 32 * s * 32, 1, 1),
+            threadgroup=(s * 32, 1, 1),
+            output_shapes=[(*x.shape[:-1], rows)],
+            output_dtypes=[mx.float32],
+        )[0]
+    none = _dummy(mx.uint8), _dummy(mx.float32)
+    y = _run_pair(x.reshape(nb_vecs, width), (BF16, BF16), (weight, *none), (weight, *none), (rows, 0), width, mx.float32)
+    return y[0].reshape(*x.shape[:-1], rows)
 
 
 _ATTN_BLOCK_KV_HELPER = r"""
@@ -1617,20 +1684,15 @@ _O_MERGE_LOCAL_SOURCE = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint grp = threadgroup_position_in_grid.x * (TPG / 32) + simdgroup_index_in_threadgroup;
     if (grp * 32 >= uint(NH * HD)) return;
-    const int NB_L = meta[4];
-    const uint idx = grp * 32 + lane, head = idx / HD, d = idx % HD;
-    float m = -1e30f, den = 0.0f, acc = 0.0f;
-    for (int b = 0; b < NB_L; ++b) {
-        const float bm = BMAX[head * nbmax + b];
-        if (bm <= -1e29f) continue;
-        const float mb = max(m, bm);
-        const float c_old = m > -1e29f ? exp(m - mb) : 0.0f;
-        const float c_new = exp(bm - mb);
-        den = den * c_old + DEN[head * nbmax + b] * c_new;
-        acc = acc * c_old + PV[(size_t(head) * nbmax + b) * HD + d] * c_new;
-        m = mb;
-    }
-    den += exp(float(sink[head]) - m);
+    const uint idx = grp * 32 + lane, head = idx / HD, d = idx % HD, blocks = uint(meta[4]);
+    float part[NBLK];
+    for (uint b = 0; b < uint(NBLK); ++b) part[b] = PV[(size_t(head) * nbmax + min(b, blocks - 1)) * HD + d];
+    const float own = lane < blocks ? BMAX[head * nbmax + lane] : -INFINITY;
+    const float m = max(simd_max(own), -1e30f);
+    const float share = own > -1e29f ? exp(own - m) : 0.0f;
+    const float den = simd_sum(lane < blocks ? share * DEN[head * nbmax + lane] : 0.0f) + exp(float(sink[head]) - m);
+    float acc = 0.0f;
+    for (uint b = 0; b < uint(NBLK); ++b) acc = fma(simd_shuffle(share, ushort(b)), part[b], acc);
     float v = float(bfloat16_t(acc / den));
     const float partner = simd_shuffle_xor(v, 1u);
     if (d >= uint(HD - RD)) {
@@ -1684,9 +1746,9 @@ def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, 
     )
     return _o_merge_local_kernel()(
         inputs=[pv, den, bmax, sink, meta, cos, sin],
-        template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024)],
+        template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024), ("NBLK", next((n for n in (4, 10) if nbmax <= n), nbmax))],
         grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1),
         threadgroup=(1024, 1, 1),
-        output_shapes=[(b_n * h * d,)],
+        output_shapes=[(b_n, h * d)],
         output_dtypes=[mx.bfloat16],
-    )[0].reshape(b_n, h * d)
+    )[0]

@@ -11,13 +11,15 @@ import struct
 import threading
 import time
 import wave
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
 from mlx_embeddings.models.gemma3_text import Model as Gemma3Embedding
 from mlx_embeddings.models.gemma3_text import ModelArgs as Gemma3EmbeddingArgs
@@ -48,14 +50,19 @@ from omlx.api.embedding_utils import (
     encode_embedding_base64,
     normalize_embedding_items,
     normalize_input,
+    resolve_embedding_prompt,
     truncate_embedding,
 )
 from omlx.engine.embedding import EmbeddingEngine
+from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
+from omlx.model_settings import ModelSettings
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from omlx.models.jina_omni_embedding import JinaOmniModel
 from omlx.models.ministral3_embedding import Model as Ministral3Embedding
 from omlx.models.ministral3_embedding import ModelArgs as Ministral3EmbeddingArgs
+from omlx.server import ServerState, app
 
 
 def _wav_data_uri(seconds: float = 0.25, sample_rate: int = 16000) -> str:
@@ -295,6 +302,24 @@ class TestEmbeddingUtils:
         result = normalize_input(["Hello", "World"])
         assert result == ["Hello", "World"]
 
+    def test_openrouter_multimodal_batch(self):
+        image = {"type": "image_url", "image_url": {"url": IMAGE_DATA_URI}}
+        video = {
+            "type": "input_video",
+            "input_video": {"data": VIDEO_DATA_URI, "format": "mp4"},
+        }
+        request = EmbeddingRequest(
+            model="test-model",
+            input=[
+                {"content": [{"type": "text", "text": "a diagram"}, image]},
+                {"content": [video]},
+            ],
+        )
+        assert normalize_input(request.input) == [
+            {"text": "a diagram", "image": IMAGE_DATA_URI},
+            {"video": VIDEO_DATA_URI},
+        ]
+
     def test_normalize_input_image_content_parts(self):
         """OpenAI image_url content parts fold into one structured item."""
         parts = [
@@ -410,6 +435,24 @@ class TestEmbeddingUtils:
                 "image": IMAGE_DATA_URI,
             },
         ]
+
+    def test_input_type_selects_setting_then_model_prompt(self):
+        prompts = {"query": "Q: ", "passage": "P: ", "web": "W: "}
+
+        assert resolve_embedding_prompt("query", None, prompts) == "Q: "
+        assert resolve_embedding_prompt("search_document", None, prompts) == "P: "
+        assert resolve_embedding_prompt("query", None, prompts, "S: ") == "S: "
+        assert resolve_embedding_prompt("document", None, {}, None, "D: ") == "D: "
+        assert resolve_embedding_prompt("query", None, {"web": "W: "}) is None
+        assert resolve_embedding_prompt("clustering", None, prompts, "S: ") is None
+        assert resolve_embedding_prompt(None, None, prompts, "S: ") is None
+
+    def test_prompt_name_wins_and_must_exist(self):
+        prompts = {"web": "W: "}
+
+        assert resolve_embedding_prompt("query", "web", prompts, "S: ") == "W: "
+        with pytest.raises(ValueError, match="'sts'.*web"):
+            resolve_embedding_prompt(None, "sts", prompts)
 
     def test_count_tokens_with_encode(self):
         """Test token counting with tokenizer that has encode method."""
@@ -589,6 +632,35 @@ class TestEmbeddingCompileFallback:
         assert len(result.embeddings) == 1
         assert result.embeddings[0] == pytest.approx([0.1, 0.2, 0.3], abs=1e-5)
 
+    def test_only_one_short_row_runs_compiled(self, monkeypatch):
+        forwards = []
+
+        def forward(input_ids, attention_mask):
+            forwards.append(input_ids.shape)
+            return SimpleNamespace(text_embeds=input_ids.astype(mx.float32))
+
+        def prepare(processor, images, texts, *args):
+            shape = (len(texts), len(texts[0]))
+            return {
+                "input_ids": mx.zeros(shape, dtype=mx.int32),
+                "attention_mask": mx.ones(shape, dtype=mx.int32),
+            }
+
+        monkeypatch.setattr("omlx.models.base_model.MAX_COMPILED_TOKENS", 2)
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model.model = forward
+        model.processor = SimpleNamespace()
+        model._is_compiled = model._try_compile()
+
+        with patch("mlx_embeddings.utils.prepare_inputs", side_effect=prepare):
+            for texts in (["aa"], ["aaa"], ["a", "a"]) * 2:
+                model.embed(texts)
+
+        assert forwards.count((1, 2)) == 1
+        assert forwards.count((1, 3)) == 2
+        assert forwards.count((2, 1)) == 2
+
     def test_is_compiled_false_uses_eager_path(self):
         """Test that embed() uses eager path when _is_compiled is False."""
         import mlx.core as mx
@@ -659,6 +731,31 @@ class TestEmbeddingCompileFallback:
 
         assert truncated.total_tokens == 8 + 3
         assert full.total_tokens == 100 + 3
+
+    def test_prompt_prefixes_text_inputs_only(self):
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model._is_compiled = False
+        model._compiled_embed = None
+        model.model = MagicMock()
+        model.processor = MagicMock(spec=["encode"])
+        model.processor.encode.side_effect = lambda text, add_special_tokens: (
+            text.split()
+        )
+
+        mock_outputs = MagicMock(spec=[])
+        mock_outputs.text_embeds = mx.array([[0.5, 0.6], [0.1, 0.2]])
+        mock_outputs.pooler_output = None
+        mock_outputs.last_hidden_state = None
+
+        with patch("mlx_embeddings.generate", return_value=mock_outputs) as generate:
+            result = model.embed(["a b", "c"], prompt="Instruct: x\nQuery: ")
+
+        assert generate.call_args.args[2] == [
+            "Instruct: x\nQuery: a b",
+            "Instruct: x\nQuery: c",
+        ]
+        assert result.total_tokens == 5 + 4
 
     def test_default_max_length_uses_tokenizer_config_fallback(self):
         """Tokenizer model_max_length is used when model config lacks a limit."""
@@ -896,6 +993,48 @@ class TestEmbeddingCompileFallback:
             inputs, return_tensors="mlx"
         )
         assert result.embeddings[0] == pytest.approx([0.3, 0.4, 0.5], abs=1e-5)
+
+    def test_prompt_is_the_item_instruction_for_qwen3_vl_processor(self):
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model._is_compiled = False
+        model._compiled_embed = None
+
+        mock_outputs = MagicMock(spec=[])
+        mock_outputs.text_embeds = mx.array([[0.3, 0.4, 0.5]] * 2)
+        mock_outputs.pooler_output = None
+        mock_outputs.last_hidden_state = None
+        model.model = MagicMock(return_value=mock_outputs)
+
+        processor = MagicMock(spec=[])
+        processor.default_embedding_instruction = "Represent the user's input."
+        processor.prepare_embedding_inputs = MagicMock(
+            return_value={
+                "input_ids": mx.array([[4, 5, 6]] * 2),
+                "attention_mask": mx.array([[1, 1, 1]] * 2),
+            }
+        )
+        model.processor = processor
+
+        model.embed(
+            [{"text": "hello"}, {"image": IMAGE_DATA_URI}], prompt="Find the doc."
+        )
+
+        processor.prepare_embedding_inputs.assert_called_once_with(
+            [
+                {"text": "hello", "instruction": "Find the doc."},
+                {"image": IMAGE_DATA_URI, "instruction": "Find the doc."},
+            ],
+            return_tensors="mlx",
+        )
+
+    def test_reads_sentence_transformers_prompts(self, tmp_path):
+        (tmp_path / "config_sentence_transformers.json").write_text(
+            json.dumps({"prompts": {"web_search_query": "Q: "}})
+        )
+
+        assert MLXEmbeddingModel(str(tmp_path)).prompts == {"web_search_query": "Q: "}
+        assert MLXEmbeddingModel(str(tmp_path / "missing")).prompts == {}
 
     def test_custom_processor_rejects_remote_image_url(self):
         """Image embedding refs reject remote URLs before processor handling."""
@@ -1943,6 +2082,55 @@ class TestGetEmbeddingMaxLength:
             assert server.get_embedding_max_length("m", None) is None
 
 
+class TestEmbeddingsEndpointPrompt:
+    @staticmethod
+    def _post(body: dict, settings: ModelSettings | None = None):
+        engine = MagicMock()
+        engine.prompts = {"web_search_query": "W: "}
+        engine.embed = AsyncMock(
+            return_value=EmbeddingOutput(
+                embeddings=[[0.1, 0.2]], total_tokens=2, dimensions=2
+            )
+        )
+
+        @asynccontextmanager
+        async def _acquire(_model, _http_request):
+            yield engine
+
+        with (
+            patch("omlx.server._server_state", ServerState()),
+            patch("omlx.server.get_embedding_engine", AsyncMock(return_value=engine)),
+            patch("omlx.server.acquire_embedding_engine", _acquire),
+            patch("omlx.server.get_embedding_max_length", return_value=512),
+            patch("omlx.server.resolve_model_id", return_value="emb"),
+            patch("omlx.server.get_server_metrics", return_value=MagicMock()),
+            patch("omlx.server.get_model_settings_for_request", return_value=settings),
+        ):
+            response = TestClient(app).post(
+                "/v1/embeddings", json={"model": "emb", "input": "hi", **body}
+            )
+        return response, engine.embed
+
+    def test_query_input_type_uses_model_setting(self):
+        settings = ModelSettings(embedding_query_prompt="Q: ")
+
+        response, embed = self._post({"input_type": "query"}, settings)
+
+        assert response.status_code == 200
+        assert embed.call_args.kwargs["prompt"] == "Q: "
+
+    def test_prompt_name_reads_model_prompts(self):
+        response, embed = self._post({"prompt_name": "web_search_query"})
+
+        assert response.status_code == 200
+        assert embed.call_args.kwargs["prompt"] == "W: "
+
+        response, embed = self._post({"prompt_name": "sts_query"})
+
+        assert response.status_code == 400
+        embed.assert_not_awaited()
+
+
 class TestNativeQwen2Embedding:
     """Native Qwen2-decoder embedding adapter (jina-code / gte-Qwen2; #686)."""
 
@@ -2737,7 +2925,10 @@ class TestMlxVlmEmbeddingGemma2:
 
         assert "audio_kwargs" not in processor.apply_chat_template.call_args.kwargs
 
-    def test_checkpoint_processor_embeds_audio(self, model_dir):
+    @pytest.mark.parametrize("vlm_loaded_first", [False, True])
+    def test_checkpoint_processor_embeds_audio(self, model_dir, vlm_loaded_first):
+        if vlm_loaded_first:
+            _patch_video_processor_bug()
         special = {
             "image_token": "<|image|>",
             "boi_token": "<|image>",
@@ -2781,7 +2972,143 @@ class TestMlxVlmEmbeddingGemma2:
 
         assert output.total_tokens == 9
         assert len(output.embeddings[0]) == 24
+        assert isinstance(model._video_processor, EmbeddingGemma2VideoProcessor)
 
+
+
+class TestJinaOmniEmbedding:
+    _VOCAB = [
+        *("[UNK]", "[PAD]", "<image>", "<|image_pad|>", "<|video_pad|>"),
+        *("<|vision_start|>", "<|vision_end|>"),
+        *("<|audio_start|>", "<|audio_pad|>", "<|audio_end|>", "Query", "red"),
+    ]
+
+    def _config(self, size: str) -> dict:
+        tokens = {
+            "small": {
+                "image_token_id": "<|image_pad|>",
+                "video_token_id": "<|video_pad|>",
+                "vision_start_token_id": "<|vision_start|>",
+                "vision_end_token_id": "<|vision_end|>",
+            },
+            "nano": {"image_token_index": "<image>"},
+        }[size]
+        tokens |= {
+            "audio_start_token_id": "<|audio_start|>",
+            "audio_token_id": "<|audio_pad|>",
+            "audio_end_token_id": "<|audio_end|>",
+        }
+        return {
+            **{key: self._VOCAB.index(token) for key, token in tokens.items()},
+            "text_config": {
+                "model_type": "",
+                "is_causal": size == "small",
+                "hidden_size": 32,
+                "num_hidden_layers": 2,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": len(self._VOCAB),
+                "max_position_embeddings": 4096,
+                "rope_parameters": {"rope_theta": 10000.0},
+                "tie_word_embeddings": True,
+            },
+            "vision_config": {
+                "model_type": "",
+                "depth": 1,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_heads": 2,
+                "patch_size": 16,
+                "num_position_embeddings": 16,
+            },
+            "audio_config": {
+                "d_model": 32,
+                "encoder_layers": 1,
+                "encoder_attention_heads": 2,
+                "encoder_ffn_dim": 64,
+                "num_mel_bins": 128,
+                "n_window": 100,
+            },
+        }
+
+    def _write_checkpoints(self, root: Path, size: str) -> tuple[Path, Path]:
+        config = self._config(size)
+        mlx_weights = {
+            name.replace("vision_tower.merger.", "merger.").replace(
+                "audio_tower.layer_norm.", "audio_tower.ln_post."
+            ): np.array(value)
+            for name, value in tree_flatten(JinaOmniModel(config).parameters())
+        }
+        torch_weights = {"audio_tower.audio_bos_eos_token.weight": np.zeros((2, 4), "f4")}
+        for name, value in mlx_weights.items():
+            if name.endswith("patch_embed.proj.weight"):
+                value = np.ascontiguousarray(value.transpose(0, 4, 1, 2, 3))
+            elif ".conv" in name and value.ndim == 3:
+                value = np.ascontiguousarray(value.transpose(0, 2, 1))
+            if size == "small":
+                name = name.replace("vision_tower.", "visual.")
+                name = name.replace("merger.", "visual.merger.")
+            torch_weights[name] = value
+
+        tokenizer = Tokenizer(
+            WordLevel({t: i for i, t in enumerate(self._VOCAB)}, "[UNK]")
+        )
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.add_special_tokens(self._VOCAB[1:-2])
+        torch_type = {"small": "qwen3_vl_audio", "nano": "llava_eurobert_audio"}[size]
+        paths = []
+        for model_type, weights in (
+            (torch_type, torch_weights),
+            (f"jina_omni_{size}_mlx", mlx_weights),
+        ):
+            path = root / model_type
+            path.mkdir()
+            (path / "config.json").write_text(
+                json.dumps({**config, "model_type": model_type})
+            )
+            (path / "chat_template.jinja").write_text("{{ messages[0]['content'] }}")
+            (path / "tokenizer_config.json").write_text(
+                json.dumps({"pad_token": "[PAD]", "padding_side": "left"})
+            )
+            tokenizer.save(str(path / "tokenizer.json"))
+            save_file(weights, path / "model.safetensors")
+            paths.append(path)
+        return tuple(paths)
+
+    @pytest.mark.parametrize("size", ["small", "nano"])
+    def test_layouts_and_mixed_media_batches_match(self, tmp_path, size):
+        frames = [Image.new("RGB", (64, 64), (40 * i, 20, 90)) for i in range(3)]
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 32), "red").save(buffer, "PNG")
+        red = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        items = [
+            {"text": "Query red"},
+            {"text": "Query <image> <|image_pad|> red"},
+            {"text": "red <image> <|image_pad|>", "image": red, "video": frames},
+            {"text": "Query <|audio_pad|>", "audio": _wav_data_uri(seconds=2.5)},
+            {"image": IMAGE_DATA_URI},
+        ]
+        vectors = []
+        for path in self._write_checkpoints(tmp_path, size):
+            assert detect_model_type(path) == "embedding"
+            model = MLXEmbeddingModel(str(path), audio_enabled=True)
+            batch = np.array(model.embed(items, max_length=3).embeddings)
+            single = [
+                model.embed([item], max_length=3).embeddings[0] for item in items
+            ]
+            np.testing.assert_allclose(batch, single, atol=2e-3)
+            no_audio = MLXEmbeddingModel(str(path))
+            text_only = no_audio.embed(items[:2], max_length=3).embeddings
+            np.testing.assert_allclose(batch[:2], text_only, atol=2e-3)
+            with pytest.raises(ValueError):
+                model.embed([{"text": "Query red", "audio": ""}])
+            vectors.append(batch)
+
+        np.testing.assert_array_equal(vectors[0], vectors[1])
+        assert np.abs(vectors[0][2] - vectors[0][4]).max() > 0.01
 
 
 class TestSiglipEmbedding:

@@ -193,6 +193,7 @@ class Request:
     sampling_params: SamplingParams
     arrival_time: float = field(default_factory=time.monotonic)
     priority: int = 0  # Lower is higher priority
+    adapter: str | None = None
 
     # Set after tokenization
     prompt_token_ids: Optional[List[int]] = None
@@ -205,6 +206,7 @@ class Request:
     output_text: str = ""
     generation_started_at: Optional[float] = None
     prefill_started_at: Optional[float] = None
+    prefill_due: int = 0
     last_activity_at: Optional[float] = None
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
@@ -217,6 +219,7 @@ class Request:
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
     prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
+    prompt_logits: Any | None = None
 
     # Paged cache fields (for BlockAwarePrefixCache)
     block_table: Optional["BlockTable"] = None  # Block table for paged cache
@@ -272,11 +275,16 @@ class Request:
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
 
     @property
+    def lora_cache_keys(self) -> Optional[Tuple[str, str]]:
+        """The LoRA adapter this request runs with, as prefix cache extra_keys."""
+        return None if self.adapter is None else ("lora", self.adapter)
+
+    @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash wrapped as extra_keys tuple."""
+        """LoRA adapter and whole-request image hash wrapped as extra_keys tuple."""
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
-        return None
+            return (*(self.lora_cache_keys or ()), self.vlm_image_hash)
+        return self.lora_cache_keys
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -292,9 +300,9 @@ class Request:
         """Segmented VLM cache key ranges for per-image-turn keying."""
         if not self.vlm_cache_key_ranges:
             return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
-        ]
+        lora = self.lora_cache_keys or ()
+        ranges = [(start, (*lora, image)) for start, image in self.vlm_cache_key_ranges]
+        return [(0, lora), *ranges] if lora else ranges
 
     # Metadata
     finish_reason: Optional[str] = None
