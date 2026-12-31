@@ -1504,6 +1504,57 @@ def decode_moe_parts(moe, x, config, mma=None, xq=None, normed=None, own_xq=None
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     lim = _const((config.swiglu_limit,))
+    if gguf_nax:
+        mx.async_eval(x)
+        own = DN.gemv_pair_nax(
+            DN.shared_up_nax(x, s, lim, config, quantize=False), s.w2
+        )[0]
+        mx.async_eval(own, *beside)
+        scores, xq_all = _gate(
+            moe, x, config, quantize_input=False, xq_dtype=mx.bfloat16
+        )
+        if reuse_routes:
+            groups, idx, w = _gguf_route_plan_kernel()(
+                inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
+                template=[("NB", nb), ("NE", ne), ("TOPK", topk)],
+                grid=(nb * 32, 1, 1), threadgroup=(nb * 32, 1, 1),
+                output_shapes=[(nb * topk * 3,), (nb * topk,), (nb * topk,)],
+                output_dtypes=[mx.uint32, mx.int32, mx.float32],
+            )
+            up_r, down_r, _ = _gguf_reuse_kernels(mma, formats, gguf_nax=True)
+            hq, _, idx, w = up_r(
+                inputs=[groups, idx, w, lim, xq_all,
+                        *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)],
+                template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)]
+                + [("S", DN.GGUF_SHARED_SPLIT)],
+                grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(nb * topk * inter,), (nb * inter,), (nb * topk,), (nb * topk,)],
+                output_dtypes=[mx.float32, mx.bfloat16, mx.int32, mx.float32],
+            )
+            partial = down_r(
+                inputs=[hq, groups, *_parts(e.w2)],
+                template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+                grid=(nb * topk * 256, dim // 32, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(nb * topk * dim,)], output_dtypes=[mx.bfloat16],
+            )[0]
+            return own, partial.reshape(nb, topk, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
+        up_r = _routed_up_kernel(formats)
+        hq, idx, w = up_r(
+            inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), lim, xq_all,
+                    *_parts(e.w1), *_parts(e.w3)],
+            template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)],
+            output_dtypes=[mx.float32, mx.int32, mx.float32],
+        )
+        _, down_r, _ = _kernels_nb(False, formats)
+        partial = down_r(
+            inputs=[hq, idx, *_parts(e.w2)],
+            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+            grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
+            output_shapes=[(nb * dim,)], output_dtypes=[mx.float32],
+        )[0]
+        return own, partial.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
     if use_nax:
         if formats[:3] == (MXFP4,) * 3:
             xq = quantize_activation(x) if xq is None else xq

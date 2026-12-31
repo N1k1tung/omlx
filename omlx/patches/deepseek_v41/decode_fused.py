@@ -316,7 +316,7 @@ def _ffn_nb(blk, normed, c, tiles, rows, beside):
         f, routed = blk.ffn.trellis_block()(x, idx, w), None
     elif isinstance(blk.ffn.experts.w1, GGUFProjection):
         reuse = rows >= 6 and getattr(blk, "_omlx_verify_exact", False)
-        f, routed, *_ = DM.decode_moe_parts(blk.ffn, x, c, reuse_routes=reuse)
+        f, routed, *_ = DM.decode_moe_parts(blk.ffn, x, c, beside=beside, reuse_routes=reuse)
     else:
         # mlx: a launch waits for the whole command buffer that made its input.
         own_xq = _norm_quant(*normed)[1]

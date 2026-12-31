@@ -987,7 +987,7 @@ _SHARED_DOWN_SOURCE = r"""
     }
 """
 
-_SWIGLU_AQ_SOURCE = r"""
+_SWIGLU_SOURCE = r"""
     const uint lane = thread_index_in_simdgroup;
     const uint blk = threadgroup_position_in_grid.x;
     const uint row = threadgroup_position_in_grid.y;
@@ -996,8 +996,12 @@ _SWIGLU_AQ_SOURCE = r"""
     const float lim = limit[0];
     if (lim > 0.0f) { up = clamp(up, -lim, lim); gate = min(gate, lim); }
     const float y = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
-    const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-    hqs[idx] = bfloat16_t(act_quant_value(y, s));
+    if (AQ) {
+        const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+        hqs[idx] = bfloat16_t(act_quant_value(y, s));
+    } else {
+        hqs[idx] = bfloat16_t(y);
+    }
 """
 
 _GGUF_HEAD_SOURCE = r"""
@@ -1146,12 +1150,12 @@ def _shared_down_kernel(fmt, reuse_routes=False):
 
 
 @cache
-def _swiglu_aq_kernel():
+def _swiglu_kernel(quantize):
     return mx.fast.metal_kernel(
-        name="v41_decode_swiglu_aq_nax",
+        name=f"v41_decode_swiglu_{'aq' if quantize else 'bf16'}_nax",
         input_names=["g_in", "u_in", "limit"],
         output_names=["hqs"],
-        source=_SWIGLU_AQ_SOURCE,
+        source=_SWIGLU_SOURCE,
         header=_HEADER,
     )
 
@@ -1407,14 +1411,14 @@ def woa_nax(oq, wq, ws, c, quantize=True):
     )[0]
 
 
-def shared_up_nax(xq, shared, limit, c):
-    """Shared expert w1 + w3 (one NAX launch) + SwiGLU + act_quant -> bf16 hqs [NB, INTER]."""
+def shared_up_nax(xq, shared, limit, c, quantize=True):
+    """Shared expert w1 + w3 (one NAX launch) + SwiGLU -> bf16 hqs [NB, INTER]."""
     nb_vecs = int(xq.shape[0])
     inter = c.moe_inter_dim
     gate, up = gemv_pair_nax(xq, shared.w1, shared.w3)
-    return _swiglu_aq_kernel()(
+    return _swiglu_kernel(quantize)(
         inputs=[gate, up, limit],
-        template=[("INTER", inter)],
+        template=[("INTER", inter), ("AQ", quantize)],
         grid=(inter // 32 * 32, nb_vecs, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(nb_vecs, inter)],
