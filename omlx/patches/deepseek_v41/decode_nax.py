@@ -124,7 +124,7 @@ def _k_split(total_n, groups):
     return s
 
 
-def format_supported(fmt, n, k):
+def format_supported(fmt, n, k, *, allow_gguf=False):
     """Whether a projection with format fmt fits the NAX kernels."""
     if fmt is None or n % 32 != 0:
         return False
@@ -133,6 +133,8 @@ def format_supported(fmt, n, k):
         return gs == 32 and k % 32 == 0
     if mode == "affine":
         return bits in (2, 3, 4, 5, 6, 8) and gs in (32, 64, 128) and k % gs == 0
+    if mode == "gguf":
+        return allow_gguf and bits in (8, 13, 14) and k % gs == 0
     return mode == "bf16" and k % gs == 0
 
 
@@ -1292,6 +1294,8 @@ def raw_weight_format(p):
     if isinstance(p, nn.Linear):
         return BF16 if p.weight.dtype == mx.bfloat16 and "bias" not in p else None
     mode = getattr(p, "mode", None)
+    if mode == "gguf":
+        return ("gguf", p.qtype, FORMATS[p.qtype][0])
     if mode == "mxfp8":
         return MXFP8 if p.group_size == 32 and "biases" not in p else None
     if (
@@ -1320,7 +1324,11 @@ def _parts(p):
 def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16, sums=False):
     """One or two projections on NAX: x [NB, K] -> (ya [NB, NA], yb [NB, NB_ROWS] or None),
     with ``sums`` also the sums of squares of ya and yb by 32 columns."""
-    if isinstance(a, GGUFProjection):
+    if isinstance(a, GGUFProjection) or isinstance(b, GGUFProjection):
+        if not isinstance(a, GGUFProjection) or (
+            b is not None and (not isinstance(b, GGUFProjection) or b.qtype != a.qtype)
+        ):
+            raise ValueError("GGUF NAX pairs require matching GGUF projections")
         rows = int(a.weight.shape[0]), 0 if b is None else int(b.weight.shape[0])
         other = a if b is None else b
         out = _run_pair(

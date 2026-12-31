@@ -715,6 +715,75 @@ def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype, rows, parts)
     np.testing.assert_array_equal(out.view(mx.uint16), narrow.view(mx.uint16))
 
 
+@pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")
+@pytest.mark.parametrize("wkv_qtype,wgate_qtype", [(8, 8), (13, 13), (14, 14), (8, 13)])
+def test_gguf_nax_compressor_and_indexer_projections(wkv_qtype, wgate_qtype):
+    from dataclasses import replace
+    from test_deepseek_v41_fused_decode import config
+
+    from omlx.patches.deepseek_v41.language import Compressor, Indexer
+
+    c = replace(config(), dim=512, head_dim=512, index_n_heads=32)
+    rng = np.random.default_rng(57)
+    x = mx.array(rng.normal(size=(1, 4, c.dim)).astype(np.float32)).astype(mx.bfloat16)
+
+    for ratio in (1, 2):
+        comp = Compressor(c, ratio)
+        comp.wkv = gguf_module(comp.wkv, wkv_qtype, 310 + ratio + wkv_qtype)
+        if ratio > 1:
+            comp.wgate = gguf_module(comp.wgate, wgate_qtype, 410 + ratio + wgate_qtype)
+        proj = df._compress_proj_nax(comp, x)
+        assert proj is not None
+        if ratio == 1:
+            ref = comp.wkv(x)
+            mx.eval(proj[0], ref)
+            np.testing.assert_allclose(
+                np.asarray(proj[0].astype(mx.float32)),
+                np.asarray(ref.astype(mx.float32)),
+                rtol=2e-2,
+                atol=1e-2,
+            )
+        else:
+            ref_kv = comp.wkv(x.astype(mx.float32))
+            ref_gate = comp.wgate(x.astype(mx.float32))
+            mx.eval(proj[0], proj[1], ref_kv, ref_gate)
+            for actual, expected in ((proj[0], ref_kv), (proj[1], ref_gate)):
+                np.testing.assert_allclose(
+                    np.asarray(actual.astype(mx.float32)),
+                    np.asarray(expected.astype(mx.float32)),
+                    rtol=2e-2,
+                    atol=1e-2,
+                )
+
+    idx = Indexer(replace(c, kv_source_layers=(0,)), 0)
+    idx.wq_b = gguf_module(idx.wq_b, wkv_qtype, 510 + wkv_qtype)
+    idx.weights_proj = gguf_module(idx.weights_proj, wkv_qtype, 610 + wkv_qtype)
+    idx.wk = gguf_module(idx.wk, wkv_qtype, 710 + wkv_qtype)
+    qr = mx.array(rng.normal(size=(1, 4, c.q_lora_rank)).astype(np.float32)).astype(mx.bfloat16)
+    positions = [5, 6, 7, 8]
+    q, w = df._index_queries(idx, x, qr, positions)
+    for r, position in enumerate(positions):
+        alone_q, alone_w = df._index_queries(
+            idx, x[:, r : r + 1], qr[:, r : r + 1], [position]
+        )
+        assert mx.array_equal(q[:, r : r + 1], alone_q).item()
+        assert mx.array_equal(w[:, r : r + 1], alone_w).item()
+
+    latent = mx.array(
+        rng.normal(size=(1, 4, c.head_dim)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    got = df.tensor_unit_rows(idx.wk, latent)
+    assert got is not None
+    expected = idx.wk(latent)
+    mx.eval(got, expected)
+    np.testing.assert_allclose(
+        np.asarray(got.astype(mx.float32)),
+        np.asarray(expected.astype(mx.float32)),
+        rtol=2e-2,
+        atol=1e-2,
+    )
+
+
 @pytest.mark.parametrize("rows", [4, 6, 16])
 @pytest.mark.parametrize("pattern", ["distinct", "same", "mixed"])
 def test_gguf_route_pairs_preserve_every_original_slot(rows, pattern):

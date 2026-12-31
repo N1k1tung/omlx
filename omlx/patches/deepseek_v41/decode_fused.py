@@ -499,13 +499,15 @@ def _index_queries(idx, x, qr, positions):
     r_n = x.shape[1]
     if DN.nax_enabled():
         fq = DN.raw_weight_format(idx.wq_b)
-        if DN.format_supported(fq, c.index_n_heads * c.index_head_dim, c.q_lora_rank):
+        if DN.format_supported(
+            fq, c.index_n_heads * c.index_head_dim, c.q_lora_rank, allow_gguf=True
+        ):
             qr_in = quantize_activation(qr) if getattr(idx.wq_b, "quantize_input", False) else qr
             q_proj = DN.gemv_pair_nax(qr_in.reshape(r_n, -1), idx.wq_b)[0]
         else:
             q_proj = _rows(idx.wq_b, qr)
         fw = DN.raw_weight_format(idx.weights_proj)
-        if DN.format_supported(fw, c.index_n_heads, c.dim):
+        if DN.format_supported(fw, c.index_n_heads, c.dim, allow_gguf=True):
             x_in = quantize_activation(x) if getattr(idx.weights_proj, "quantize_input", False) else x
             w_proj = DN.gemv_pair_nax(x_in.reshape(r_n, -1), idx.weights_proj)[0].reshape(1, r_n, -1)
         else:
@@ -543,7 +545,7 @@ def _compress_proj_nax(comp, x):
         return None
     r = comp.ratio
     n_kv, k = int(comp.wkv.weight.shape[0]), DN.input_dims(comp.wkv)
-    if not DN.format_supported(fw, n_kv, k):
+    if not DN.format_supported(fw, n_kv, k, allow_gguf=True):
         return None
     q_kv = getattr(comp.wkv, "quantize_input", False)
     if r == 1:
@@ -551,10 +553,14 @@ def _compress_proj_nax(comp, x):
         return (DN.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=x.dtype)[0].reshape(1, -1, n_kv), None)
     fg = DN.raw_weight_format(comp.wgate)
     n_g = int(comp.wgate.weight.shape[0])
-    if not DN.format_supported(fg, n_g, k):
+    if not DN.format_supported(fg, n_g, k, allow_gguf=True):
         return None
     q_gate = getattr(comp.wgate, "quantize_input", False)
-    if q_kv == q_gate:
+    paired = (
+        isinstance(comp.wkv, GGUFProjection) == isinstance(comp.wgate, GGUFProjection)
+        and (not isinstance(comp.wkv, GGUFProjection) or comp.wkv.qtype == comp.wgate.qtype)
+    )
+    if q_kv == q_gate and paired:
         x_in = quantize_activation(x) if q_kv else x
         kv, gate = DN.gemv_pair_nax(x_in.reshape(-1, k), comp.wkv, comp.wgate, out_dtype=mx.float32)
     else:
@@ -611,7 +617,9 @@ def tensor_unit_rows(p, x):
     """p(x) for up to MAX_ROWS rows x [1, R, K] with one weight read, or None where the
     tensor-unit kernels do not read p."""
     fmt = DN.raw_weight_format(p) if DN.nax_enabled() and x.shape[0] == 1 and 1 <= x.shape[1] <= DN.MAX_ROWS else None
-    if fmt is None or not DN.format_supported(fmt, int(p.weight.shape[0]), DN.input_dims(p)):
+    if fmt is None or not DN.format_supported(
+        fmt, int(p.weight.shape[0]), DN.input_dims(p), allow_gguf=True
+    ):
         return None
     x_in = quantize_activation(x) if getattr(p, "quantize_input", False) else x
     return DN.gemv_pair_nax(x_in.reshape(-1, DN.input_dims(p)), p, out_dtype=x.dtype)[0].reshape(1, x.shape[1], -1)
