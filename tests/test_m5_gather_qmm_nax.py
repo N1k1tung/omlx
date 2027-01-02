@@ -522,6 +522,12 @@ def test_failed_self_test_falls_back(installed, monkeypatch):
 
 
 @needs_nax
+def test_split_affine_post_clamp_matches_unfused():
+    key = ("split_affine", mx.bfloat16, 10.0, nax._EPI_POST_CLAMPED, 4, 64)
+    assert nax._check_split_affine(key) is True
+
+
+@needs_nax
 def test_split_mxfp4_epilogues_match_their_unfused_results():
     key = (mx.bfloat16, "mxfp4", 4, 32, P(SEG, 64, 64, 0, 0), True, True)
     situ = key + (nax._EPI_SITU, (1.5, 2.0))

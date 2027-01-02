@@ -13,6 +13,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import lru_cache
@@ -32,17 +33,11 @@ from ..model_settings import (
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
+from ..utils.metal_sync import get_peak_memory, reset_peak_memory
 from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
-
-try:
-    import mlx.core as mx
-
-    HAS_MLX = True
-except ImportError:
-    HAS_MLX = False
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +128,7 @@ class BenchmarkRequest(BaseModel):
     warmup_mode: BenchmarkWarmupMode = BenchmarkWarmupMode.QUICK
     align_prompt_to_ane: bool = False
     force_lm_engine: bool = False
+    hold_other_requests: bool = True
     # When set, the benchmark runs against a remote OpenAI-compatible
     # endpoint instead of a local engine and model_id is the remote
     # model name (not validated against the local catalog).
@@ -990,6 +986,20 @@ async def _restore_concurrency(
         logger.warning(f"Benchmark: max concurrent requests restore failed: {e}")
 
 
+async def _restore_concurrency_and_release(
+    engine_pool: Any,
+    previous: int | None,
+    lifted: int | None,
+    limited_model: str | None,
+    held: bool,
+) -> None:
+    await _restore_concurrency(engine_pool, previous, lifted)
+    if limited_model is not None:
+        await engine_pool.apply_model_concurrency_limit(limited_model)
+    if held:
+        engine_pool.release_held_requests()
+
+
 def _tokens_after(timeline: list[tuple[float, int]], at: float) -> int:
     """Tokens a request produced after `at`, from its (time, count) timeline."""
     if not timeline:
@@ -1043,7 +1053,7 @@ async def _run_single_test(
 
     # Reset peak memory tracking
     try:
-        mx.reset_peak_memory()
+        reset_peak_memory()
     except Exception:
         pass
 
@@ -1111,7 +1121,7 @@ async def _run_single_test(
 
     # Get peak memory
     try:
-        peak_memory = mx.get_peak_memory()
+        peak_memory = get_peak_memory()
     except Exception:
         peak_memory = 0
 
@@ -1450,22 +1460,13 @@ async def _run_batch_test(
 
     # Submit all requests concurrently. Nothing else generates during the
     # gather, so the process-global peak counter belongs to this batch.
-    if HAS_MLX:
-        try:
-            mx.reset_peak_memory()
-        except Exception:
-            pass
+    reset_peak_memory()
     wall_start = time.perf_counter()
     results = await asyncio.gather(
         *[_single_request(prompts[i]) for i in range(batch_size)]
     )
     wall_end = time.perf_counter()
-    peak_memory = 0
-    if HAS_MLX:
-        try:
-            peak_memory = mx.get_peak_memory()
-        except Exception:
-            peak_memory = 0
+    peak_memory = get_peak_memory()
 
     # Aggregate metrics
     total_gen_tokens = sum(r["completion_tokens"] for r in results)
@@ -2161,7 +2162,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     previous_speed_priority = _pin_speed_priority(engine_pool)
     previous_decode_fairness = _pin_prefill_first(engine_pool)
     previous_concurrency: int | None = None
+    model_limit_lifted = False
     lifted_concurrency: int | None = None
+    owns_models = not request.hold_other_requests
 
     try:
         run.model_settings_snapshot = _with_benchmark_context(
@@ -2196,6 +2199,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lora_adapter = getattr(model_settings, "lora_adapter", None)
 
         # Phase 1: Unload all loaded models
+        if request.hold_other_requests:
+            await _send_event(
+                run,
+                {
+                    "type": "progress",
+                    "phase": "unload",
+                    "message": "Waiting for running requests to finish...",
+                    "current": 0,
+                    "total": total_tests,
+                },
+            )
+            await engine_pool.hold_requests()
+            owns_models = True
         loaded_ids = engine_pool.get_loaded_model_ids()
         if loaded_ids:
             await _send_event(
@@ -2574,6 +2590,12 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             previous_concurrency = await _lift_concurrency_for_batch(
                 engine_pool, lifted_concurrency
             )
+            own_limit = getattr(model_settings, "max_concurrent_requests", None)
+            if own_limit is not None and own_limit < lifted_concurrency:
+                await engine_pool.apply_model_concurrency_limit(
+                    request.model_id, lifted_concurrency
+                )
+                model_limit_lifted = True
 
         for batch_size in (
             request.batch_sizes if (batch_core is not None or chat is not None) else []
@@ -2630,6 +2652,16 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             logger.info(f"Benchmark: unloaded {request.model_id} after benchmark")
         except Exception as e:
             logger.warning(f"Benchmark: failed to unload {request.model_id}: {e}")
+
+        if request.hold_other_requests:
+            _restore_speed_priority(engine_pool, previous_speed_priority)
+            _restore_prefill_first(engine_pool, previous_decode_fairness)
+            await asyncio.shield(
+                _restore_concurrency_and_release(
+                    engine_pool, previous_concurrency, lifted_concurrency, None, True
+                )
+            )
+            previous_concurrency = None
 
         # Done
         overall_duration = time.perf_counter() - overall_start
@@ -2693,6 +2725,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
             return
 
+        if getattr(engine, "deployment", None) is not None:
+            run.upload_state["phase"] = "skipped"
+            run.upload_state["skipped_reason"] = "cluster"
+            await _send_event(
+                run,
+                {
+                    "type": "upload_skipped",
+                    "reason": "cluster",
+                    "features": run.feature_flags,
+                },
+            )
+            return
+
         if chat is not None:
             # Splash runs measure a different engine; keep them out of the
             # oMLX community leaderboard.
@@ -2737,10 +2782,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
         # Try to unload the model on cancellation
-        try:
-            await engine_pool._unload_engine(request.model_id)
-        except Exception:
-            pass
+        if owns_models:
+            with suppress(Exception):
+                await engine_pool._unload_engine(request.model_id)
 
     except Exception as e:
         logger.error(f"Benchmark error: {e}", exc_info=True)
@@ -2754,12 +2798,22 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
         # Try to unload the model on error
-        try:
-            await engine_pool._unload_engine(request.model_id)
-        except Exception:
-            pass
+        if owns_models:
+            with suppress(Exception):
+                await engine_pool._unload_engine(request.model_id)
 
     finally:
+        _restore_speed_priority(engine_pool, previous_speed_priority)
+        _restore_prefill_first(engine_pool, previous_decode_fairness)
+        restored = asyncio.create_task(
+            _restore_concurrency_and_release(
+                engine_pool,
+                previous_concurrency,
+                lifted_concurrency,
+                request.model_id if model_limit_lifted else None,
+                request.hold_other_requests,
+            )
+        )
         if chat is not None:
             try:
                 await chat.aclose()
@@ -2770,12 +2824,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 run.sampler.stop()
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"Benchmark: sampler stop failed: {e}")
-        _restore_speed_priority(engine_pool, previous_speed_priority)
-        _restore_prefill_first(engine_pool, previous_decode_fairness)
-        # Shielded: a second cancel while restoring must not leave the cap raised.
-        await asyncio.shield(
-            _restore_concurrency(engine_pool, previous_concurrency, lifted_concurrency)
-        )
+        await asyncio.shield(restored)
 
 
 async def _run_external_benchmark(run: BenchmarkRun) -> None:

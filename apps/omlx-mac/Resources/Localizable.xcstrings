@@ -11183,6 +11183,42 @@
         }
       }
     },
+    "bench.throughput.upload.skipped.cluster" : {
+      "comment" : "Skipped-upload reason when the benchmarked model ran on a cluster of Macs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster-Ergebnisse werden nicht eingereicht, weil die Rangliste jedes Ergebnis einem einzelnen Mac zuordnet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster results are not submitted because the leaderboard lists each result under a single Mac."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I risultati di un cluster non vengono inviati perché la classifica attribuisce ogni risultato a un singolo Mac."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Результаты кластера не отправляются, потому что рейтинг относит каждый результат к одному Mac."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "集群的结果不会提交，因为排行榜会将每条结果归入单台 Mac。"
+          }
+        }
+      }
+    },
     "bench.throughput.upload.skipped.custom_generation_length" : {
       "comment" : "Skipped-upload reason when the benchmark used a generation length other than 128 tokens",
       "extractionState" : "manual",
@@ -21590,6 +21626,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ 可以运行此模型。请在模型的高级设置中开启。"
+          }
+        }
+      }
+    },
+    "models.library.files" : {
+      "comment" : "Tooltip and context menu item that opens the model's Hugging Face file list, to review downloads and fetch more files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файлы…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件…"
           }
         }
       }
@@ -38163,6 +38235,18 @@
             "value" : "Predefinito del modello"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル既定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38173,6 +38257,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型默认"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model default"
           }
         }
       }
@@ -38199,6 +38289,18 @@
             "value" : "%lld token"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld トークン"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
+          }
+        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38209,6 +38311,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld 个 Token"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tokens"
           }
         }
       }
@@ -41795,6 +41903,168 @@
         }
       }
     },
+    "settings.basic.max_concurrent.label" : {
+      "comment" : "Row label for the per-model limit on simultaneous requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximale gleichzeitige Anfragen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max Concurrent Requests"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Richieste simultanee max"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大同時リクエスト数"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최대 동시 요청 수"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Максимум одновременных запросов"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大并发请求数"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大並行請求數"
+          }
+        }
+      }
+    },
+    "settings.basic.max_concurrent.sub" : {
+      "comment" : "Sublabel for the per-model limit on simultaneous requests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wie viele Anfragen dieses Modell gleichzeitig bearbeitet. Die übrigen warten. Leer = globales Limit."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "How many requests this model works on at once. The rest wait their turn. Empty = the global limit."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quante richieste elabora questo modello contemporaneamente. Le altre attendono il loro turno. Vuoto = limite globale."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルが同時に処理するリクエスト数。残りは順番を待ちます。空欄 = グローバルの上限。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델이 동시에 처리하는 요청 수입니다. 나머지는 순서를 기다립니다. 비워 두면 전역 한도를 사용합니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сколько запросов эта модель обрабатывает одновременно. Остальные ждут очереди. Пусто = общий лимит."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此模型同时处理的请求数，其余请求排队等候。留空 = 使用全局上限。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此模型同時處理的請求數，其餘請求依序等候。留空 = 使用全域上限。"
+          }
+        }
+      }
+    },
+    "settings.basic.max_concurrent.error" : {
+      "comment" : "Error when the per-model request limit is not a whole number of 1 or more",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximale gleichzeitige Anfragen muss eine ganze Zahl ab 1 oder leer sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max Concurrent Requests must be a whole number of 1 or more, or empty."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Richieste simultanee max deve essere un numero intero pari o superiore a 1, oppure vuoto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大同時リクエスト数は1以上の整数か空欄にしてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최대 동시 요청 수는 1 이상의 정수이거나 비어 있어야 합니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Максимум одновременных запросов: целое число от 1 или пусто."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大并发请求数必须是 1 或以上的整数，或留空。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大並行請求數必須是 1 或以上的整數，或留空。"
+          }
+        }
+      }
+    },
     "settings.basic.reranker_context_window.sub" : {
       "comment" : "Sublabel for the context window field of a reranker model",
       "extractionState" : "manual",
@@ -44394,49 +44664,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hält die große N-Gramm-Tabelle (Qwen4 PLE oder DeepSeek V4.1 Engram) auf SSD und liest nur die benötigten Zeilen. Spart Arbeitsspeicher, die Geschwindigkeit hängt von den SSD-Lesevorgängen ab. Eine Änderung dieser Einstellung lädt das Modell neu."
+            "value" : "Hält die große N-Gramm-Tabelle auf SSD und liest nur die benötigten Zeilen. Spart Arbeitsspeicher, die Geschwindigkeit hängt von den SSD-Lesevorgängen ab. Eine Änderung dieser Einstellung lädt das Modell neu."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keeps the large N-gram table (Qwen4 PLE or DeepSeek V4.1 Engram) on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model."
+            "value" : "Keeps the large N-gram table on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mantiene su SSD la grande tabella N-gram (Qwen4 PLE o DeepSeek V4.1 Engram) e legge solo le righe necessarie. Risparmia memoria, ma la velocità dipende dalle letture SSD. Cambiare questa impostazione ricarica il modello."
+            "value" : "Mantiene su SSD la grande tabella N-gram e legge solo le righe necessarie. Risparmia memoria, ma la velocità dipende dalle letture SSD. Cambiare questa impostazione ricarica il modello."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "大きな N-gram テーブル（Qwen4 PLE または DeepSeek V4.1 Engram）を SSD に置き、必要な行だけを読み込みます。メモリを節約できますが、速度は SSD の読み込み性能に左右されます。この設定を変更するとモデルが再読み込みされます。"
+            "value" : "大きな N-gram テーブルを SSD に置き、必要な行だけを読み込みます。メモリを節約できますが、速度は SSD の読み込み性能に左右されます。この設定を変更するとモデルが再読み込みされます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "큰 N-gram 테이블(Qwen4 PLE 또는 DeepSeek V4.1 Engram)을 SSD에 두고 필요한 행만 읽습니다. 메모리를 아끼지만 속도는 SSD 읽기 성능에 따라 달라집니다. 이 설정을 바꾸면 모델이 다시 로드됩니다."
+            "value" : "큰 N-gram 테이블을 SSD에 두고 필요한 행만 읽습니다. 메모리를 아끼지만 속도는 SSD 읽기 성능에 따라 달라집니다. 이 설정을 바꾸면 모델이 다시 로드됩니다."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Хранит большую таблицу N-gram (Qwen4 PLE или DeepSeek V4.1 Engram) на SSD и читает только нужные строки. Экономит память, но скорость зависит от чтения с SSD. При изменении этой настройки модель перезагружается."
+            "value" : "Хранит большую таблицу N-gram на SSD и читает только нужные строки. Экономит память, но скорость зависит от чтения с SSD. При изменении этой настройки модель перезагружается."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将大型 N-gram 表（Qwen4 PLE 或 DeepSeek V4.1 Engram）保留在 SSD 上，只读取所需的行。可节省内存，但速度取决于 SSD 读取性能。更改此设置会重新加载模型。"
+            "value" : "将大型 N-gram 表保留在 SSD 上，只读取所需的行。可节省内存，但速度取决于 SSD 读取性能。更改此设置会重新加载模型。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將大型 N-gram 表（Qwen4 PLE 或 DeepSeek V4.1 Engram）保留在 SSD 上，只讀取需要的列。可節省記憶體，但速度取決於 SSD 讀取效能。變更此設定會重新載入模型。"
+            "value" : "將大型 N-gram 表保留在 SSD 上，只讀取需要的列。可節省記憶體，但速度取決於 SSD 讀取效能。變更此設定會重新載入模型。"
           }
         }
       }
@@ -64684,7 +64954,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads."
+            "value" : "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1, MiniMax M3 and Mistral Large 5, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. On some models, long prompts also use INT8 attention. Cannot be combined with ANE prefill. Applies after the model reloads."
           }
         },
         "zh-Hans" : {

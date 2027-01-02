@@ -15,7 +15,7 @@ from fastapi import HTTPException
 import omlx.server  # noqa: F401 - ensure server module is imported first
 from omlx.admin import routes as admin_routes
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.model_settings import ModelSettings
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 def _failed_pool() -> tuple[EnginePool, EngineEntry]:
@@ -489,6 +489,31 @@ async def test_gpu_power_limit_saves_without_reload():
 
 
 @pytest.mark.asyncio
+async def test_max_concurrent_requests_applies_without_reload():
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    pool.apply_model_concurrency_limit = AsyncMock()
+    settings = ModelSettings()
+
+    def request(limit):
+        return admin_routes.ModelSettingsRequest(max_concurrent_requests=limit)
+
+    result = await _update_settings(pool, settings, request(1))
+    assert settings.max_concurrent_requests == 1
+    assert result["requires_reload"] is False
+    pool.apply_model_concurrency_limit.assert_awaited_once_with(entry.model_id)
+    pool._unload_engine.assert_not_awaited()
+
+    await _update_settings(pool, settings, request(None))
+    assert settings.max_concurrent_requests is None
+
+    with pytest.raises(pydantic.ValidationError):
+        request(0)
+
+
+@pytest.mark.asyncio
 async def test_qwen_ane_prefill_change_unloads_a_loaded_engine():
     pool, entry = _failed_pool()
     entry.config_model_type = "qwen3_5"
@@ -777,9 +802,10 @@ async def test_oqh_checkpoint_refuses_a8_and_ane_prefill(tmp_path, field):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_type,expected", [("qwen3_5", True), ("qwen3_5_moe", False)]
+    "model_type,expected",
+    [("qwen3_5", True), ("deepseek_v41", True), ("qwen3_5_moe", False)],
 )
-async def test_only_dense_trellis_checkpoints_accept_a8_prefill(
+async def test_only_trellis_checkpoints_with_a8_kernels_accept_a8_prefill(
     tmp_path, model_type, expected
 ):
     (tmp_path / "config.json").write_text(
@@ -1456,3 +1482,35 @@ def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
         )
         is not None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["x", "y"])
+async def test_alias_of_unloaded_record_is_refused_until_its_model_is_saved(
+    tmp_path, alias
+):
+    record = {
+        "model_alias": "x",
+        "additional_aliases": ["y"],
+        "mtp_enabled": True,
+        "dflash_enabled": True,
+    }
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": 4, "models": {"model-b": record}})
+    )
+    manager = ModelSettingsManager(tmp_path)
+    pool, _ = _failed_pool()
+    request = admin_routes.ModelSettingsRequest(model_alias=alias)
+
+    with (
+        patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+        patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+        patch.object(admin_routes, "_get_server_state", return_value=MagicMock()),
+    ):
+        with pytest.raises(HTTPException, match="already used by model 'model-b'"):
+            await admin_routes.update_model_settings("ling", request, is_admin=True)
+
+        manager.set_settings("model-b", ModelSettings())
+        await admin_routes.update_model_settings("ling", request, is_admin=True)
+
+    assert manager.get_model_id_for_alias(alias) == "ling"

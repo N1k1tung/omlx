@@ -714,6 +714,8 @@ def test_gguf_shared_nax_matches_across_verify_widths(shared_qtype, rows, parts)
         [dm.fused_decode_moe_nb(moe, part, c)[0] for part in mx.split(x, parts)]
     )
     np.testing.assert_array_equal(out.view(mx.uint16), narrow.view(mx.uint16))
+    single = dm.fused_decode_moe_nb(moe, x[:1], c, mma=True)[0]
+    np.testing.assert_array_equal(out[:1].view(mx.uint16), single.view(mx.uint16))
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="Requires NAX tensor units")

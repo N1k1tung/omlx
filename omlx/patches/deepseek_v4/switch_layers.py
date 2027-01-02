@@ -15,7 +15,7 @@ from mlx_lm.models.activations import swiglu
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches.m5_gather_qmm import fused_gate_up_activation
-from omlx.patches.m5_gather_qmm_nax import split_affine_swiglu
+from omlx.patches.m5_gather_qmm_nax import sorted_gather_qmm, split_affine_swiglu
 from omlx.patches.moe_routes import sort_routes
 
 _DEEPSEEK_MXFP4_SMALL_BLOCK_BM = 16
@@ -86,6 +86,8 @@ def _scatter_unsort(x, inv_order, shape=None):
 def _mxfp4_block_builder(num_experts: int, bm: int):
     source = r"""
         const uint expert = thread_index_in_threadgroup;
+        const int M = indices_shape[0];
+        const int MAX_BLOCKS = (M + BM - 1) / BM + NUM_EXPERTS;
 
         threadgroup atomic_int local_count;
         if (expert == 0) {
@@ -156,8 +158,6 @@ def _build_mxfp4_blocks(indices: mx.array, num_experts: int, bm: int):
         template=[
             ("NUM_EXPERTS", num_experts),
             ("BM", bm),
-            ("M", indices.size),
-            ("MAX_BLOCKS", max_blocks),
         ],
         grid=(num_experts, 1, 1),
         threadgroup=(num_experts, 1, 1),
@@ -600,6 +600,7 @@ class SwitchGLU(nn.Module):
                 getattr(self.activation, "limit", None),
                 bits=self.gate_proj.bits,
                 group_size=self.gate_proj.group_size,
+                post_clamp=getattr(self.activation, "clamp_after_silu", False),
             )
         if x_act is not None:
             x = x_act
@@ -690,12 +691,22 @@ class SwitchGLU(nn.Module):
             and self.down_proj["scales"].dtype in (mx.float16, mx.bfloat16)
         ):
             x = x.astype(self.down_proj["scales"].dtype)
-        x = self.down_proj(
-            x,
-            idx,
-            sorted_indices=do_sort,
-            block_plan=block_plan,
-        )
+        down = self.down_proj
+        x_down = None
+        if x_act is not None and down.mode == "affine" and down.bits in (2, 3):
+            x_down = sorted_gather_qmm(
+                x,
+                down["weight"],
+                down["scales"],
+                down["biases"],
+                idx.astype(mx.uint32),
+                group_size=down.group_size,
+                bits=down.bits,
+                allow_low_bit_affine=True,
+            )
+        if x_down is None:
+            x_down = down(x, idx, sorted_indices=do_sort, block_plan=block_plan)
+        x = x_down
 
         if (
             weighted_sum

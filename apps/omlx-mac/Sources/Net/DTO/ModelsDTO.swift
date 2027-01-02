@@ -74,7 +74,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var deepseekV41EngramSsdOffloadForced: Bool? = nil
     var deepseekV41EngramResidentBytes: Int64? = nil
     var deepseekV41EngramMmapBytes: Int64? = nil
-    var skipVisionEncoderSupported: Bool? = nil
+    var hy4EngramSsdOffloadSupported: Bool? = nil
     var visionEncoderBytes: Int64? = nil
     var moeExpertOffloadSupported: Bool? = nil
     /// True on M1/M2 for checkpoints that still carry bfloat16 leaves.
@@ -112,6 +112,7 @@ extension ModelDTO {
     }
 
     var isInHFCache: Bool { sourceType == "hf_cache" }
+    var localRepoID: String? { sourceType == "local" ? sourceRepoId : nil }
     var isGGUF: Bool { modelFormat == "gguf" }
 }
 
@@ -124,6 +125,7 @@ struct ExternalEngineOption: Codable, Equatable, Sendable, Identifiable {
     var note: String? = nil
     /// Hugging Face repo of the draft the engine lacks, when one provides it.
     var draftRepo: String? = nil
+    var visionEncoderBytes: Int64? = nil
 }
 
 struct ModelSettingsDTO: Codable, Equatable, Sendable {
@@ -143,6 +145,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let qwen4PleSsdOffload: Bool?
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
+    var hy4EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
     var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String? = nil
@@ -152,6 +155,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var gpuPowerLimitW: Int? = nil
     let reasoningParser: String?
     let ttlSeconds: Int?
+    var maxConcurrentRequests: Int? = nil
     let isPinned: Bool?
     let isDefault: Bool?
     let isFavorite: Bool?
@@ -244,10 +248,12 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var presencePenalty: Double? = nil
     var repetitionPenalty: Double? = nil
     var ttlSeconds: Int? = nil
+    var maxConcurrentRequests: Int?? = nil
     var enableThinking: Bool?? = nil // nil omits the key. .some(nil) sends JSON null.
     var qwen4PleSsdOffload: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
+    var hy4EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
     var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String?? = nil // .some(nil) sends JSON null (off).

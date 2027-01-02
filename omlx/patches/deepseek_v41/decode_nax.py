@@ -225,15 +225,14 @@ inline void nax_aff_decode8(const device uchar* p, thread bfloat16_t* out) {
 
 // Affine NAX accumulator: 32 output rows starting at n0, NB <= 16 input vectors,
 // K split across S simdgroups. Exact per-group scale * (A @ Q^T) + bias * sum(x) in FP32.
-template <int K, int BITS, int GS, int S, int NB, typename W_PTR, typename S_PTR, typename B_PTR>
+template <int K, int BITS, int GS, int S, typename W_PTR, typename S_PTR, typename B_PTR>
 __attribute__((always_inline)) inline void aff_nax_accum(
-    const device bfloat16_t* x, W_PTR w, S_PTR sc, B_PTR bi,
+    int NB, const device bfloat16_t* x, W_PTR w, S_PTR sc, B_PTR bi,
     int n0, int sg, int fm, int fn, int q4,
     thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
-    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / GS;
     constexpr int ROW_BYTES = K * BITS / 8;
 
@@ -429,16 +428,15 @@ __attribute__((always_inline)) inline void aff_nax_accum(
 
 // MXFP8 NAX accumulator (group_size = 32): supports both dense (x_stride = K, x_off = 0)
 // and grouped projections like wo_a (x_stride = G * K, x_off = grp * K).
-template <int K, int S, int NB, typename W_PTR, typename S_PTR>
+template <int K, int S, typename W_PTR, typename S_PTR>
 __attribute__((always_inline)) inline void mxfp8_nax_accum(
-    const device bfloat16_t* x, W_PTR w, S_PTR sc,
+    int NB, const device bfloat16_t* x, W_PTR w, S_PTR sc,
     int n0, int sg, int fm, int fn, int q4,
     ulong x_stride, ulong x_off,
     thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
-    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / 32;
 
     const device uchar* wrow[2][2];
@@ -507,14 +505,13 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
     }
 }
 
-template <int K, int S, int NB, typename W_PTR>
+template <int K, int S, typename W_PTR>
 __attribute__((always_inline)) inline void bf16_nax_accum(
-    const device bfloat16_t* x, W_PTR w, int n0, int sg, int fm, int fn, int q4,
+    int NB, const device bfloat16_t* x, W_PTR w, int n0, int sg, int fm, int fn, int q4,
     thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
-    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / 64;
 
     const device bfloat16_t* wrow[2][2];
@@ -591,13 +588,13 @@ def _nax_role_macros(roles):
     for role, (mode, bits, gs) in roles:
         if mode == "gguf":
             quant = {8: "q8", 13: "q5", 14: "q6"}[bits]
-            call = f"{quant}_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
+            call = f"{quant}_nax_accum<K_, S_>(NB_, x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
         elif mode == "bf16":
-            call = "bf16_nax_accum<K_, S_, NB_>(x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
+            call = "bf16_nax_accum<K_, S_>(NB_, x_, w_, n0_, sg_, fm_, fn_, q4_, acc_)"
         elif mode == "affine":
-            call = f"aff_nax_accum<K_, {bits}, {gs}, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
+            call = f"aff_nax_accum<K_, {bits}, {gs}, S_>(NB_, x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
         else:
-            call = "mxfp8_nax_accum<K_, S_, NB_>(x_, w_, s_, n0_, sg_, fm_, fn_, q4_, ulong(K_), 0ul, acc_)"
+            call = "mxfp8_nax_accum<K_, S_>(NB_, x_, w_, s_, n0_, sg_, fm_, fn_, q4_, ulong(K_), 0ul, acc_)"
         lines.append(
             f"#define {role}_NAX(K_, S_, NB_, x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_) {call}"
         )
@@ -607,6 +604,7 @@ def _nax_role_macros(roles):
 _GEMV_PAIR_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    const int NB = x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const short2 coord = Frag::get_coord();
@@ -652,9 +650,9 @@ _GEMV_PAIR_SOURCE = r"""
 """
 
 _GGUF_Q8_HEADER = r"""
-template <int K, int S, int NB>
+template <int K, int S>
 inline void q8_nax_accum(
-    const device bfloat16_t* x, const device uchar* w, int n0, int sg,
+    int NB, const device bfloat16_t* x, const device uchar* w, int n0, int sg,
     int fm, int fn, int q4,
     thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
@@ -713,9 +711,9 @@ inline int4 q6_code4(const device uchar* b, uint k) {
     return int4(as_type<uchar4>((lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4))) - 32;
 }
 
-template <int K, int S, int NB>
+template <int K, int S>
 inline void q6_nax_accum(
-    const device bfloat16_t* x, const device uchar* w, int n0, int sg,
+    int NB, const device bfloat16_t* x, const device uchar* w, int n0, int sg,
     int fm, int fn, int q4,
     thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
@@ -776,9 +774,9 @@ inline int4 q5_code4(const device uchar* b, uint k) {
     return int4(as_type<uchar4>((lo & 0x0f0f0f0fu) | ((hi & 0x01010101u) << 4)));
 }
 
-template <int K, int S, int NB>
+template <int K, int S>
 inline void q5_nax_accum(
-    const device bfloat16_t* x, const device uchar* packed, int n0, int sg,
+    int NB, const device bfloat16_t* x, const device uchar* packed, int n0, int sg,
     int fm, int fn, int q4,
     thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
@@ -864,6 +862,7 @@ GGUF_SHARED_UP_HEADERS = {
 _WQB_ROPE_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    const int NB = x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const short2 coord = Frag::get_coord();
@@ -904,6 +903,7 @@ _WQB_ROPE_SOURCE = r"""
 _WOA_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    const int NB = ONE ? 1 : x_shape[0];
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const short2 coord = Frag::get_coord();
@@ -912,7 +912,7 @@ _WOA_SOURCE = r"""
     const int grp = n0 / R;
 
     Frag::dtype_frag_t<float> acc[2];
-    mxfp8_nax_accum<K, S, NB>(x, w, sc, n0, sg, fm, fn, q4, ulong(G * K), ulong(grp * K), acc);
+    mxfp8_nax_accum<K, S>(NB, x, w, sc, n0, sg, fm, fn, q4, ulong(G * K), ulong(grp * K), acc);
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
     nax_reduce_tile<S>(sg, lane, acc, red);
@@ -1356,7 +1356,7 @@ def _run_pair(x, formats, a, b, rows, k, out_dtype, sums=False):
     s = 8 if formats[0][0] == "gguf" else _k_split(na + nb_rows, k // max(f[2] for f in formats))
     return _pair_kernel(formats)(
         inputs=[x.astype(mx.bfloat16), *a, *b],
-        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s), ("SUMS", sums)],
+        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("S", s), ("SUMS", sums)],
         grid=((na + nb_rows) // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs, na), (nb_vecs, max(nb_rows, 1))]
@@ -1380,7 +1380,7 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     s = 8 if fmt == GGUF_Q6 else _k_split(nq, groups)
     return _wqb_kernel(fmt)(
         inputs=inputs,
-        template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
+        template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("S", s)],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs, nq)],
@@ -1400,9 +1400,9 @@ def woa_nax(oq, wq, ws, c, quantize=True):
             ("R", c.o_lora_rank),
             ("K", k),
             ("G", c.o_groups),
-            ("NB", nb_vecs),
             ("S", s),
             ("QUANT", int(quantize)),
+            ("ONE", nb_vecs == 1),
         ],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
